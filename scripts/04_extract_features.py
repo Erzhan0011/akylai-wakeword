@@ -111,7 +111,7 @@ def main():
 
     fe = FeatureExtractor()
     rng = np.random.default_rng(args.seed)
-    ctx = mp.get_context("fork") if hasattr(mp, "get_context") else mp
+    ctx = mp.get_context("fork" if "fork" in mp.get_all_start_methods() else "spawn")   # Windows has no fork
     with ctx.Pool(fcfg.get("workers", 4), initializer=_init,
                   initargs=(aug_cfg, bg_files, args.seed, fcfg["normalize_volume"])) as pool:
         for split in args.splits:

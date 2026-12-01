@@ -54,7 +54,9 @@ def split_from_path(p: str):
     return None
 
 
-def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: list, max_rows: int | None):
+def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: list, max_rows: int | None,
+                   quota: dict | None = None):
+    """quota: {label: clips still wanted}; rows of a label whose quota is used up are skipped."""
     pf = pq.ParquetFile(pq_path)
     cols = pf.schema_arrow.names
     audio_col = next((c for c in cols if c.lower() in ("audio", "wav", "speech")), None)
@@ -72,6 +74,14 @@ def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: lis
         for i in range(len(d[audio_col])):
             if max_rows and n >= max_rows:
                 return
+            if quota is not None and not any(quota.values()):
+                return
+            label = d["label"][i] if "label" in d and d["label"][i] is not None else g_label
+            if label is None:
+                continue
+            label = int(label)
+            if quota is not None and not quota.get(label):
+                continue
             a = d[audio_col][i]
             b = a.get("bytes") if isinstance(a, dict) else a
             if not b:
@@ -80,10 +90,8 @@ def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: lis
                 x = A.decode_bytes(b)
             except Exception:
                 continue
-            label = d["label"][i] if "label" in d and d["label"][i] is not None else g_label
-            if label is None:
-                continue
-            label = int(label)
+            if quota is not None:
+                quota[label] -= 1
             if label == 1:
                 kind = "positive"
             elif label == -1:
@@ -97,6 +105,32 @@ def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: lis
                              wake_end_ms=end, text=(d[text_col][i] if text_col else None),
                              split=hint_split, group=None, duration_ms=int(len(x) / 16)))
             n += 1
+
+
+def download_repo_balanced(repo: str, real: int, rows: list, per_class: int):
+    """Download parquet files one by one until `per_class` positives and negatives are collected
+    (a small balanced start for laptops, instead of the whole multi-GB snapshot)."""
+    from huggingface_hub import HfApi, hf_hub_download
+    token = os.environ.get("HF_TOKEN")
+    try:
+        files = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset", token=token)
+                       if f.endswith(".parquet"))
+    except Exception as e:
+        print(f"!! cannot list {repo}: {type(e).__name__}: {str(e)[:160]}")
+        return
+    start = len(rows)
+    quota = {1: per_class, 0: per_class}
+    for f in files:
+        if not any(quota.values()):
+            break
+        print(f"{repo}: {f}  (still need {quota[1]} positive, {quota[0]} negative)")
+        local = hf_hub_download(repo, f, repo_type="dataset", token=token,
+                                local_dir=str(DATA_DIR / repo.replace("/", "__")))
+        unpack_parquet(Path(local), repo, f, real, rows, None, quota)
+    if any(quota.values()):
+        print(f"!! {repo} ran out of clips: missing {quota}")
+    for r in rows[start:]:      # single-split dataset -> split by voice in 02_clean_and_split.py
+        r["split"] = None
 
 
 def download_repo(repo: str, real: int, rows: list, max_rows: int | None):
@@ -139,6 +173,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--datasets", nargs="*", default=list(DEFAULT_DATASETS))
     ap.add_argument("--max-rows-per-file", type=int, default=None, help="for quick tests")
+    ap.add_argument("--per-class", type=int, default=None,
+                    help="balanced small start: N positives + N negatives per dataset (downloads only the files needed)")
     ap.add_argument("--local-dir", type=Path, help="add a folder of your own audio files")
     ap.add_argument("--label", type=int, default=0)
     ap.add_argument("--kind", default="negative", choices=["positive", "negative", "confusable", "background"])
@@ -151,7 +187,10 @@ def main():
         add_local(args.local_dir, args.label, args.kind, args.real, rows)
     else:
         for repo in args.datasets:
-            download_repo(repo, DEFAULT_DATASETS.get(repo, 0), rows, args.max_rows_per_file)
+            if args.per_class:
+                download_repo_balanced(repo, DEFAULT_DATASETS.get(repo, 0), rows, args.per_class)
+            else:
+                download_repo(repo, DEFAULT_DATASETS.get(repo, 0), rows, args.max_rows_per_file)
 
     new = pd.DataFrame(rows)
     if META.exists():

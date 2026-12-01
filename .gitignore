@@ -1,5 +1,8 @@
-work/
+# work/clips (dataset wavs + metadata.csv) is tracked; raw downloads, features, models, runs are not
+work/*
+!work/clips/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .pytest_cache/
+.venv/
