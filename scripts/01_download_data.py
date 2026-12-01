@@ -13,7 +13,12 @@ import _common  # noqa: F401
 import argparse
 import os
 import re
+import time
 from pathlib import Path
+
+# huggingface_hub defaults to a 10 s read timeout, which a slow or flaky link blows through
+# constantly; the retry storm that follows can even exhaust the DNS resolver.
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 
 import numpy as np
 import pandas as pd
@@ -99,16 +104,33 @@ def unpack_parquet(pq_path: Path, repo: str, rel_name: str, real: int, rows: lis
             n += 1
 
 
-def download_repo(repo: str, real: int, rows: list, max_rows: int | None):
+def download_repo(repo: str, real: int, rows: list, max_rows: int | None, retries: int = 6):
+    """Download one dataset. Access errors are final; network errors are retried.
+
+    snapshot_download resumes from the half-written files it left behind, so a broken
+    connection must not be treated like "no access" - that throws away gigabytes.
+    """
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+
     token = os.environ.get("HF_TOKEN")
-    try:
-        local = snapshot_download(repo_id=repo, repo_type="dataset", token=token,
-                                  local_dir=str(DATA_DIR / repo.replace("/", "__")),
-                                  allow_patterns=["*.parquet", "*.md", "*.json"])
-    except Exception as e:  # gated / private / no access
-        print(f"!! cannot download {repo}: {type(e).__name__}: {str(e)[:160]}")
-        return
+    local = None
+    for attempt in range(1, retries + 1):
+        try:
+            local = snapshot_download(repo_id=repo, repo_type="dataset", token=token,
+                                      local_dir=str(DATA_DIR / repo.replace("/", "__")),
+                                      allow_patterns=["*.parquet", "*.md", "*.json"],
+                                      max_workers=4)
+            break
+        except (GatedRepoError, RepositoryNotFoundError) as e:  # gated / private / no access
+            print(f"!! cannot download {repo}: {type(e).__name__}: {str(e)[:160]}")
+            return
+        except Exception as e:  # flaky network: resume what is already on disk
+            print(f".. {repo}: attempt {attempt}/{retries} failed: {type(e).__name__}: {str(e)[:120]}")
+            if attempt == retries:
+                print(f"!! giving up on {repo}; partial files are kept, re-run to resume")
+                return
+            time.sleep(min(60, 5 * 2 ** (attempt - 1)))
     files = sorted(Path(local).rglob("*.parquet"))
     print(f"{repo}: {len(files)} parquet files")
     start = len(rows)
