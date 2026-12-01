@@ -1,0 +1,26 @@
+# core (data, features, training, evaluation)
+numpy
+scipy
+soundfile
+onnxruntime            # on a GPU machine: onnxruntime-gpu (feature extraction is the slow step)
+onnx
+pandas
+pyarrow
+pyyaml
+tqdm
+tabulate
+huggingface_hub
+torch
+torchaudio             # only for the CRNN baseline
+
+# GigaAM verifier / dataset cleaning (scripts 02 --gigaam-check, 06 --verifier, 07 --gigaam, 08)
+transformers<5
+hydra-core
+omegaconf
+sentencepiece
+
+# speaker-grouped split (script 02)
+speechbrain
+
+# optional
+# sounddevice          # scripts/demo_mic.py

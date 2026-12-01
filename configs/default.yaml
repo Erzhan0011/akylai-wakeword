@@ -1,0 +1,52 @@
+# Main config. Every script reads it; override with --config my.yaml
+
+features:
+  normalize_volume: false       # experiment: per-window loudness levelling (speaker-client idea). Slower eval;
+                                # gain augmentation below already covers quiet/loud speakers
+  # how many augmented copies of each clip go into training (more = more robust, slower)
+  rounds:
+    positive_real: 10           # live voices are rare and most valuable -> upweight (openww-AkylAi lesson)
+    positive_tts: 2
+    confusable: 4               # hard negatives: кулай, алтынай, лайк ...
+    negative: 1
+  background_windows: 40000     # pure noise / music / speech-without-wake-word windows
+  extra_background_dirs: []     # folders with your own noise/music/podcasts (any length)
+  rir_dirs: []                  # optional real room/speaker impulse responses (e.g. rir_device.wav)
+  workers: 4
+
+augment:                        # see akylai/augment.py AugmentConfig for all fields
+  p_speed: 0.25
+  p_device_color: 0.40
+  p_rir: 0.45
+  p_background: 0.70
+  snr_db: [-3.0, 20.0]
+  p_colored_noise: 0.20
+  p_bandlimit: 0.10
+  p_mulaw: 0.05
+  p_clip: 0.08
+  gain_db: [-25.0, 6.0]
+
+train:
+  head: gru                     # gru (CRNN-style attention) or dnn (openWakeWord style)
+  layer_size: 64
+  n_blocks: 2
+  dropout: 0.2
+  steps: 30000
+  batch_size: 512
+  lr: 0.001
+  weight_decay: 0.0001
+  # share of each batch per class group (hard negatives are oversampled on purpose)
+  batch_mix: {positive: 0.35, confusable: 0.2, negative: 0.25, background: 0.2}
+  label_smoothing: 0.02
+  target_fp_rate: 0.005         # model selection: best recall on val positives at this val false-alarm rate
+  eval_every: 1000
+
+detector:
+  threshold: 0.5                # stage-1 threshold (set from the evaluation report)
+  vad_threshold: 0.3            # Silero VAD gate (from the speaker client); 0 disables
+  vad_hold_chunks: 13           # keep the detector awake ~1 s after speech stops
+  patience: 2                   # chunks above threshold in a row before firing
+  refractory_s: 1.5             # ignore new triggers right after one
+  verifier: false               # GigaAM second stage
+  verifier_threshold: 0.2       # stage-1 score that triggers verification (lower = more recall)
+  verifier_accept: 0.84
