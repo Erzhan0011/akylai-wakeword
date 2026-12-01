@@ -27,7 +27,7 @@ from akylai.dataset import META, load_meta, save_meta
 DEFAULT_DATASETS = {
     # repo id                                                 : real recordings?
     "KaniTTS-research-team/wake-word-metadata-akylai-dataset-v2": 0,   # 34.8k, mostly TTS
-    "Simonlob/Wake_word_Akylai": 1,                                     # ~1.6k live voices (gated)
+    "the-cramer-project/Wake_word_Akylai": 1,                   # ~1.6k live voices (gated; moved from Simonlob/)
     "kyrgyz-ai/AkylAi_Wake_Word_V4_Dataset": 0,                         # private: confusables, podcasts, MUSAN
 }
 TEXT_COLS = ("text", "word", "transcript", "sentence", "phrase")
