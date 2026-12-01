@@ -27,7 +27,7 @@ from tqdm import tqdm
 
 from akylai import audio as A
 from akylai.config import CLIPS_DIR, DATA_DIR, ensure_dirs
-from akylai.dataset import META, load_meta, save_meta
+from akylai.dataset import COLUMNS, META, load_meta, save_meta
 
 DEFAULT_DATASETS = {
     # repo id                                                 : real recordings?
@@ -175,10 +175,13 @@ def main():
         for repo in args.datasets:
             download_repo(repo, DEFAULT_DATASETS.get(repo, 0), rows, args.max_rows_per_file)
 
-    new = pd.DataFrame(rows)
+    new = pd.DataFrame(rows) if rows else pd.DataFrame(columns=COLUMNS)
     if META.exists():
         old = load_meta()
         new = pd.concat([old[~old.path.isin(new.path)] if len(new) else old, new], ignore_index=True)
+    if new.empty:
+        print("no clips were added - nothing downloaded and no existing metadata.csv")
+        return
     save_meta(new)
     print(new.groupby(["source", "kind"]).size().to_string())
     print("metadata ->", META)
