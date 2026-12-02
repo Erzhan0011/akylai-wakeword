@@ -18,7 +18,9 @@ the streaming detector sees it.
 import _common  # noqa: F401
 import argparse
 import importlib
+import json
 import random
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -26,16 +28,26 @@ from scipy.signal import resample_poly
 from tqdm import tqdm
 
 from akylai import audio as A
-from akylai.config import CLIPS_DIR, CONFUSABLE_WORDS, ensure_dirs
+from akylai.config import CLIPS_DIR, REPO_ROOT, ensure_dirs
 from akylai.dataset import META, load_meta, save_meta
 
-POS_TEMPLATES = ["Акылай", "Акылай!", "Акылай?", "Акылай.", "Эй, Акылай", "Салам, Акылай", "Ой, Акылай",
-                 "Акылай, Акылай", "Угуп жатасыңбы, Акылай", "Кана, Акылай"]
-NEG_TEMPLATES = ["{w}", "{w}!", "{w}?", "Эй, {w}", "Салам, {w}", "{w} кайда?", "Бул {w}", "{w}, кел бери"]
-GENERAL_NEG = ["Бүгүн аба ырайы кандай?", "Музыка кой", "Саат канча болду?", "Мен үйгө бара жатам",
-               "Жакшы, рахмат", "Кечээ кинотеатрга бардым", "Акыл менен иш кыл", "Ал абдан акылдуу бала",
-               "Бакыт деген эмне?", "Алтынай мектепке кетти", "Кулай турган дарак", "Лайк басып кой",
-               "Николай Петрович келди", "Ушундай болот экен", "Акыркы жолу качан көрдүң?"]
+# Phrase lists live in configs/true.json ({"positive": [...]}) and configs/false.json
+# ({"confusables": [...], "general": [...]}). Positives must END with «Акылай»: the clip end is
+# stored as the wake word's end.
+PHRASES_TRUE = REPO_ROOT / "configs" / "true.json"
+PHRASES_FALSE = REPO_ROOT / "configs" / "false.json"
+
+
+def load_phrases(true_path: Path, false_path: Path):
+    pos = json.loads(true_path.read_text(encoding="utf-8"))["positive"]
+    neg = json.loads(false_path.read_text(encoding="utf-8"))
+    bad = [p for p in pos if not p.rstrip("!?.… ").lower().endswith("акылай")]
+    if bad:
+        raise SystemExit(f"{true_path.name}: these positives do not end with «Акылай»: {bad}")
+    leaked = [p for p in neg["confusables"] + neg["general"] if "акылай" in p.lower()]
+    if leaked:
+        raise SystemExit(f"{false_path.name}: these negatives contain «Акылай»: {leaked}")
+    return pos, neg["confusables"], neg["general"]
 
 
 class EspeakBackend:
@@ -101,11 +113,15 @@ def main():
     ap.add_argument("--n-neg", type=int, default=4000)
     ap.add_argument("--voices", type=int, default=200, help="number of voice ids to cycle through")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--true", type=Path, default=PHRASES_TRUE, help="positive phrases (JSON)")
+    ap.add_argument("--false", type=Path, default=PHRASES_FALSE, help="confusable + general phrases (JSON)")
+    ap.add_argument("--p-confusable", type=float, default=0.7, help="share of negatives taken from confusables")
     ap.add_argument("--split", default="train", choices=["train", "auto"],
                     help="train (default): TTS only for training; auto: hold out some voices for val/test (smoke tests)")
     args = ap.parse_args()
     ensure_dirs()
     random.seed(args.seed)
+    pos_phrases, conf_phrases, gen_phrases = load_phrases(args.true, args.false)
 
     if args.backend in ("mms", "espeak"):
         be = MMSBackend() if args.backend == "mms" else EspeakBackend()
@@ -115,12 +131,12 @@ def main():
         synth = getattr(importlib.import_module(mod), fn)
 
     tag = f"tts_{args.backend}"
-    jobs = [("pos", random.choice(POS_TEMPLATES)) for _ in range(args.n_pos)]
+    jobs = [("positive", random.choice(pos_phrases)) for _ in range(args.n_pos)]
     for _ in range(args.n_neg):
-        if random.random() < 0.8:
-            jobs.append(("neg", random.choice(NEG_TEMPLATES).format(w=random.choice(CONFUSABLE_WORDS).capitalize())))
+        if random.random() < args.p_confusable:
+            jobs.append(("confusable", random.choice(conf_phrases)))
         else:
-            jobs.append(("neg", random.choice(GENERAL_NEG)))
+            jobs.append(("negative", random.choice(gen_phrases)))
 
     rows = []
     for i, (kind, text) in enumerate(tqdm(jobs, desc="tts")):
@@ -133,9 +149,8 @@ def main():
         x = trim_silence(voice_variety(A.to_mono_16k(np.asarray(wav, dtype=np.float32), sr)))
         rel = f"{tag}/{kind}/{i:07d}.wav"
         A.save(CLIPS_DIR / rel, x)
-        rows.append(dict(path=rel, label=1 if kind == "pos" else 0,
-                         kind="positive" if kind == "pos" else "confusable", source=tag, real=0,
-                         wake_end_ms=int(len(x) / 16) if kind == "pos" else None, text=text,
+        rows.append(dict(path=rel, label=1 if kind == "positive" else 0, kind=kind, source=tag, real=0,
+                         wake_end_ms=int(len(x) / 16) if kind == "positive" else None, text=text,
                          split=None, group=f"{tag}:voice{voice}", duration_ms=int(len(x) / 16)))
 
     new = pd.DataFrame(rows)
