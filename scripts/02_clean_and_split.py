@@ -9,7 +9,8 @@ Steps
   2. (optional) GigaAM transcribes clips; positives that clearly are not «акылай» and negatives that
      clearly are «акылай» are written to reports/suspect_labels.csv and dropped with --drop-suspect;
   3. speaker grouping with ECAPA voice embeddings (speechbrain) -> group ids;
-  4. split by group: dataset-provided splits are kept, the rest goes 80/10/10.
+  4. split by group: dataset-provided splits are kept, other clips of those voices follow them,
+     the rest goes 80/10/10.
 """
 import _common  # noqa: F401
 import argparse
@@ -96,6 +97,19 @@ def assign_split(group: str, val: float, test: float) -> str:
     return "test" if h < test else ("val" if h < test + val else "train")
 
 
+def assign_splits(df: pd.DataFrame, val: float, test: float) -> pd.Series:
+    """Keep splits that are already set; every other clip goes where its voice already is."""
+    fixed = df[df.split.isin(["train", "val", "test"])]
+    by_group = fixed.groupby("group").split
+    straddling = int((by_group.nunique() > 1).sum())
+    if straddling:
+        print(f"WARNING: {straddling} voice groups are in several splits already set in metadata.csv; "
+              "kept as is, scores on those voices will be optimistic")
+    home = by_group.agg(lambda s: s.value_counts().index[0]).to_dict()
+    return pd.Series([s if s in ("train", "val", "test") else home.get(g) or assign_split(g, val, test)
+                      for s, g in zip(df.split, df.group)], index=df.index, dtype=object)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gigaam-check", action="store_true")
@@ -117,15 +131,11 @@ def main():
         print("WARNING: random split - the same voice can be in train and test, scores will be optimistic")
         df.loc[speech, "group"] = df.loc[speech, "path"]
     else:
-        df.loc[speech, "group"] = [f"{s}:{g}" for s, g in
-                                   zip(df.loc[speech, "source"], speaker_groups(df[speech], args.speaker_threshold))]
+        # no dataset name in the id: the same voice can appear in several datasets
+        df.loc[speech, "group"] = speaker_groups(df[speech], args.speaker_threshold)
     df.loc[~speech, "group"] = "background"
 
-    hinted = df.split.isin(["train", "val", "test"])
-    df.loc[speech & ~hinted, "split"] = [assign_split(g, args.val, args.test) for g in df.loc[speech & ~hinted, "group"]]
-    # A voice group must not straddle splits: majority split of the group wins.
-    maj = df[speech].groupby("group").split.agg(lambda s: s.value_counts().index[0])
-    df.loc[speech & ~hinted, "split"] = df.loc[speech & ~hinted, "group"].map(maj)
+    df.loc[speech, "split"] = assign_splits(df[speech], args.val, args.test)
     df.loc[~speech, "split"] = "train"
 
     save_meta(df)

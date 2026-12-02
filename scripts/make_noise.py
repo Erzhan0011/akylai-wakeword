@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from akylai.config import SR
+from akylai.config import ROOT, SR
 
 
 def colored(rng: np.random.Generator, n: int, beta: float) -> np.ndarray:
@@ -64,10 +64,12 @@ KINDS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("work/noise"))
+    # An absolute default keeps the output in <repo>/work/noise whatever directory you run from,
+    # so every machine ends up with the same file names; the fixed seed makes the content identical too.
+    ap.add_argument("--out", type=Path, default=ROOT / "noise")
     ap.add_argument("--n", type=int, default=30, help="total number of files")
     ap.add_argument("--seconds", type=float, default=20.0)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0, help="fixed on purpose: the team shares one noise set")
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)

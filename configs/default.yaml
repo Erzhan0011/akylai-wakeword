@@ -42,7 +42,7 @@ train:
   eval_every: 1000
 
 detector:
-  threshold: 0.5                # stage-1 threshold (set from the evaluation report)
+  threshold: null               # stage-1 threshold; null = the one saved with the model, a number overrides it
   vad_threshold: 0.3            # Silero VAD gate (from the speaker client); 0 disables
   vad_hold_chunks: 13           # keep the detector awake ~1 s after speech stops
   patience: 2                   # chunks above threshold in a row before firing

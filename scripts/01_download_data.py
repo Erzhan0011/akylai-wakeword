@@ -144,6 +144,11 @@ def download_repo(repo: str, real: int, rows: list, max_rows: int | None, retrie
 
 
 def add_local(folder: Path, label: int, kind: str, real: int, rows: list):
+    old = load_meta(META) if META.exists() else pd.DataFrame(columns=COLUMNS)
+    for s in old[old.path.str.startswith(f"local__{folder.name}/")].source.unique():
+        if Path(s.removeprefix("local:")).resolve() != folder.resolve():
+            raise SystemExit(f"a different folder named '{folder.name}' was already added ({s}); "
+                             "rename this one, otherwise its clips could overwrite the old ones")
     for p in tqdm(sorted(folder.rglob("*")), desc=folder.name):
         if p.suffix.lower() not in (".wav", ".flac", ".mp3", ".ogg", ".m4a"):
             continue
@@ -151,7 +156,9 @@ def add_local(folder: Path, label: int, kind: str, real: int, rows: list):
             x = A.load(p)
         except Exception:
             continue
-        rel = f"local__{folder.name}/{p.stem}.wav"
+        rel = f"local__{folder.name}/{p.relative_to(folder).as_posix()}"     # subfolders keep names unique
+        if p.suffix != ".wav":
+            rel += ".wav"                                                    # 1.mp3 -> 1.mp3.wav, not 1.wav
         A.save(CLIPS_DIR / rel, x)
         rows.append(dict(path=rel, label=label, kind=kind, source=f"local:{folder}", real=real,
                          wake_end_ms=None, text=None, split=None, group=None, duration_ms=int(len(x) / 16)))
