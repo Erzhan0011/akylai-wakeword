@@ -40,11 +40,11 @@ def load_models(paths, cfg, use_baselines, verifier):
             models["baseline_crnn (колонка)"] = CRNNBaseline()
         if (MODELS_DIR / "baseline_oww.onnx").exists():
             models["baseline_oww (akylai_real)"] = OWWBaseline(vad_threshold=0)
-    det_cfg = {k: v for k, v in cfg["detector"].items() if k not in ("threshold", "verifier")}
+    det_cfg = {k: v for k, v in cfg["detector"].items() if k != "verifier"}
     for p in paths:
         p = Path(p)
         name = p.parent.name if p.name == "akylai.onnx" else p.stem
-        models[name] = WakeWordDetector(p, **det_cfg)
+        models[name] = WakeWordDetector(p, verifier=False, **det_cfg)
         if verifier is not None:
             models[name + " + GigaAM"] = WakeWordDetector(p, verifier_model=verifier, **dict(det_cfg, verifier=True))
     return models
@@ -187,7 +187,7 @@ def stream_triggers(m, seg: np.ndarray) -> int:
     gate = m.cfg["verifier_threshold"] if ver is not None else model_threshold(m)
     win = getattr(m, "BUFFER", 32000)
     pad = np.concatenate([np.zeros(win - CHUNK_SAMPLES, np.float32), seg])
-    refr = int(1.5 * 16000 / CHUNK_SAMPLES)
+    refr = int(m.cfg.get("refractory_s", 1.5) * 16000 / CHUNK_SAMPLES)
     n, run, cool = 0, 0, 0
     for i, s in enumerate(scores):
         if cool > 0:

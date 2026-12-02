@@ -14,7 +14,7 @@ from akylai.detector import WakeWordDetector
 
 
 def OWWBaseline(path: Path = MODELS_DIR / "baseline_oww.onnx", **kw) -> WakeWordDetector:
-    return WakeWordDetector(path, normalize=False, threshold=0.5, **kw)
+    return WakeWordDetector(path, normalize=False, threshold=0.5, verifier=False, **kw)
 
 
 class CRNNBaseline:

@@ -34,7 +34,7 @@ def main():
     ap.add_argument("--gigaam", action="store_true")
     args = ap.parse_args()
 
-    det = WakeWordDetector(args.model, vad_threshold=0.0)
+    det = WakeWordDetector(args.model, vad_threshold=0.0, verifier=False)
     ver = None
     if args.gigaam:
         from akylai.verifier import GigaAMVerifier
