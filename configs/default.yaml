@@ -43,7 +43,7 @@ train:
 
 detector:
   threshold: null               # stage-1 threshold; null = the one saved with the model, a number overrides it
-  vad_threshold: 0.3            # Silero VAD gate (from the speaker client); 0 disables
+  vad_threshold: 0.1            # Silero VAD gate; 0 disables. 0.3 dropped 31% of quiet (-25 dB) wake words
   vad_hold_chunks: 13           # keep the detector awake ~1 s after speech stops
   patience: 2                   # chunks above threshold in a row before firing
   refractory_s: 1.5             # ignore new triggers right after one
