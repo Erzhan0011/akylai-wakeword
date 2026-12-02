@@ -17,12 +17,10 @@ import numpy as np
 import onnxruntime as ort
 
 from akylai import audio as A
+from akylai.cfg import load_config
 from akylai.config import CHUNK_SAMPLES, MODELS_DIR, WINDOW_SAMPLES
 from akylai.features import FeatureExtractor
 from akylai.vad import SileroVAD
-
-DEFAULTS = dict(threshold=0.5, vad_threshold=0.3, vad_hold_chunks=13, patience=2, refractory_s=1.5,
-                verifier=False, verifier_threshold=0.2, verifier_accept=0.84)
 
 
 class WakeWordDetector:
@@ -32,10 +30,11 @@ class WakeWordDetector:
         meta_path = model_path.with_suffix(".json")
         self.meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         self.normalize = self.meta.get("normalize_volume", False) if normalize is None else normalize
-        self.cfg = dict(DEFAULTS)
-        if "suggested_threshold" in self.meta:
-            self.cfg["threshold"] = self.meta["suggested_threshold"]
+        # arguments > configs/default.yaml > threshold saved with the model
+        self.cfg = load_config()["detector"]
         self.cfg.update({k: v for k, v in settings.items() if v is not None})
+        if self.cfg["threshold"] is None:
+            self.cfg["threshold"] = self.meta.get("suggested_threshold", 0.5)
         so = ort.SessionOptions()
         so.intra_op_num_threads = 2
         self.head = ort.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])

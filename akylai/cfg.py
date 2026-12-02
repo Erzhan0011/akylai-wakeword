@@ -10,9 +10,9 @@ DEFAULT = REPO_ROOT / "configs" / "default.yaml"
 
 
 def load_config(path: str | Path | None = None) -> dict:
-    cfg = yaml.safe_load(Path(DEFAULT).read_text())
+    cfg = yaml.safe_load(Path(DEFAULT).read_text(encoding="utf-8"))
     if path:
-        _merge(cfg, yaml.safe_load(Path(path).read_text()) or {})
+        _merge(cfg, yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
     return cfg
 
 
