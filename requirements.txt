@@ -22,5 +22,9 @@ sentencepiece
 # speaker-grouped split (script 02)
 speechbrain
 
+# cutting speech into single words (script 09_split_words.py)
+yt-dlp                 # downloads only the wanted section of a video
+imageio-ffmpeg         # ships an ffmpeg binary; skip it if ffmpeg is already in your PATH
+
 # optional
 # sounddevice          # scripts/demo_mic.py

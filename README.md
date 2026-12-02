@@ -35,6 +35,39 @@ python scripts/06_evaluate.py --models "work/runs/*/akylai.onnx"   # сравн�
 
 Проще всего — в Google Colab: `notebooks/akylai_colab.ipynb` (все шаги по порядку, данные хранятся на Google Drive).
 
+## Для команды: быстрый старт
+
+Чтобы результаты `06_evaluate` можно было сравнивать между собой, у всех должен быть **один и тот же**
+train/val/test. Готовая таблица лежит в репозитории — `splits/metadata.csv`; её подкладывает
+`use_shared_split.py` **вместо** шага 02.
+
+```bash
+git clone https://github.com/Erzhan0011/akylai-wakeword
+cd akylai-wakeword
+pip install -r requirements.txt
+export HF_TOKEN=hf_...            # свой токен
+export HF_HUB_DISABLE_XET=1       # если скачивание висит
+python scripts/00_download_models.py
+python scripts/01_download_data.py --datasets KaniTTS-research-team/wake-word-metadata-akylai-dataset-v2
+python scripts/make_noise.py
+python scripts/01_download_data.py --local-dir work/noise --label -1 --kind background --real 0
+python scripts/use_shared_split.py      # вместо 02_clean_and_split.py!
+python scripts/04_extract_features.py
+python scripts/05_train.py --name <имя>_v1
+python scripts/06_evaluate.py --models "work/runs/*/akylai.onnx"
+```
+
+**Шаг `02_clean_and_split.py` не запускать.** Он пересчитывает разбиение по голосам, которые нашлись
+именно на вашей машине, — тест станет другим, и числа будет не с чем сравнивать.
+
+`use_shared_split.py` копирует `splits/metadata.csv` в `work/clips/metadata.csv` (старую таблицу
+сохраняет как `work/clips/metadata.backup.csv`), проверяет, что все клипы из таблицы есть на диске,
+и печатает, сколько строк найдено, сколько нет и какую команду запустить, чтобы докачать нехватку.
+
+Пути клипов воспроизводимы: `01_download_data.py` нумерует строки внутри каждого parquet-шарда по
+порядку (`<датасет>/<шард>/0000123.wav`), а `make_noise.py` работает с фиксированным seed — у всех
+получаются те же имена файлов и то же содержимое. Это проверяется тестом `tests/test_smoke.py`.
+
 ## Все скрипты
 
 | Скрипт | Что делает |

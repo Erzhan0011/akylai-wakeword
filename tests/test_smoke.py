@@ -64,3 +64,55 @@ def test_streaming_matches_offline_and_cascade():
                            verifier_threshold=0.0, patience=1)
     fired = [det.process(x[i:i + 1280])["fired"] for i in range(0, len(x), 1280)]
     assert not any(fired) and FakeVerifier.calls > 0
+
+
+# --- the shared split: everyone must get the same clip paths out of 01_download_data.py ---
+
+REPO = Path(__file__).resolve().parent.parent
+SHARED_SPLIT = REPO / "splits" / "metadata.csv"
+SHARDS = sorted((REPO / "work/data").glob("*/data/*.parquet")) if (REPO / "work/data").exists() else []
+
+
+def test_noise_is_reproducible(tmp_path):
+    """make_noise.py must give byte-identical files on every machine (fixed seed)."""
+    import hashlib
+    import subprocess
+    out = []
+    for run in ("a", "b"):
+        d = tmp_path / run
+        subprocess.run([sys.executable, str(REPO / "scripts/make_noise.py"),
+                        "--out", str(d), "--n", "5", "--seconds", "1"], check=True,
+                       capture_output=True)
+        out.append({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(d.glob("*.wav"))})
+    assert len(out[0]) == 5
+    assert out[0] == out[1]
+
+
+@pytest.mark.skipif(not SHARDS or not SHARED_SPLIT.exists(),
+                    reason="needs splits/metadata.csv and a downloaded parquet shard")
+def test_unpacked_paths_match_the_shared_split(tmp_path, monkeypatch):
+    """Re-unpacking a shard must reproduce the paths and durations recorded in the shared split."""
+    import importlib.util
+
+    import pandas as pd
+
+    monkeypatch.setenv("AKYLAI_ROOT", str(tmp_path / "work"))      # keep the real work/ untouched
+    for m in [k for k in sys.modules if k.startswith("akylai")]:
+        del sys.modules[m]
+    sys.path.insert(0, str(REPO / "scripts"))
+    spec = importlib.util.spec_from_file_location("dl01", REPO / "scripts/01_download_data.py")
+    dl01 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dl01)
+
+    shard = SHARDS[0]
+    repo_id = shard.parent.parent.name.replace("__", "/", 1)
+    rows: list = []
+    dl01.unpack_parquet(shard, repo_id, str(shard.relative_to(shard.parent.parent)), 0, rows, 20)
+    fresh = pd.DataFrame(rows)
+    assert len(fresh) == 20
+
+    shared = pd.read_csv(SHARED_SPLIT)
+    merged = fresh.merge(shared[["path", "duration_ms", "label"]], on="path", suffixes=("_new", "_old"))
+    assert len(merged) == len(fresh), "paths differ from the shared split"
+    assert (merged.duration_ms_new == merged.duration_ms_old).all()
+    assert (merged.label_new == merged.label_old).all()
