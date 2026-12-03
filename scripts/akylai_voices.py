@@ -197,18 +197,30 @@ class Api:
         self.s.headers["Authorization"] = f"Bearer {key}"
 
     def call(self, method, path, **kw):
-        while True:
-            r = self.s.request(method, path if path.startswith("http") else BASE + path, timeout=300, **kw)
+        import uuid
+        import requests
+        if method == "POST":                            # a retried POST is answered once, never charged twice
+            kw["headers"] = {**kw.get("headers", {}), "Idempotency-Key": str(uuid.uuid4())}
+        for attempt in range(8):
+            try:
+                r = self.s.request(method, path if path.startswith("http") else BASE + path, timeout=300, **kw)
+            except (requests.ConnectionError, requests.Timeout):
+                time.sleep(30)                          # network hiccup
+                continue
             if r.status_code == 429:
                 time.sleep(int(r.headers.get("Retry-After", "5")))
                 continue
-            if r.status_code == 503:
-                time.sleep(30)
+            if r.status_code >= 500 or (r.status_code == 409 and "idempotency_in_progress" in r.text):
+                time.sleep(30)                          # server hiccup (502/503 pages are not JSON)
                 continue
             if r.status_code >= 400:
-                err = r.json().get("error", {})
+                try:
+                    err = r.json().get("error", {})
+                except ValueError:
+                    err = {"message": r.text[:200]}
                 raise RuntimeError(f"{r.status_code} {err.get('code')}: {err.get('message')} {err.get('details', '')}")
             return r
+        raise RuntimeError(f"{method} {path}: AkylAI kept failing, try again later")
 
     def wait(self, job):
         while job["status"] in ("queued", "processing"):
@@ -258,7 +270,7 @@ def gen(args):
         try:
             if ref is not None:                                         # clone, use, delete
                 with (REFS / ref["path"]).open("rb") as f:
-                    job = api.call("POST", "/voices", files={"file": (ref["path"], f, "audio/mpeg")},
+                    job = api.call("POST", "/voices", files={"file": (ref["path"], f.read(), "audio/mpeg")},
                                    data={"name": name[:100], "gender": ref["gender"], "language": "ky",
                                          "consent": "true"}).json()
                 voice_id = api.wait(job)["result"]["voice"]["id"]
