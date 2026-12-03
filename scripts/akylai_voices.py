@@ -12,8 +12,11 @@
 
 The speaker id is kept in refs.csv and in every file name, so a speaker is never cloned twice, and
 done.txt lets an interrupted run continue where it stopped.
-Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases and the
-result is cut at the pauses. A batch that cannot be cut into exactly that many phrases is dropped.
+Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases. AkylAI may
+skip, repeat or reorder phrases in a batch, so the result is cut at every pause and each piece is labelled
+by what GigaAM hears: in a positive batch a piece is kept if it ends in «Акылай», in the other batches
+if it is speech without «Акылай». The raw batch is always kept
+in work/akylai_tts/raw/, so `recut` can redo the cutting later without paying again.
 """
 import _common  # noqa: F401
 import argparse
@@ -34,6 +37,8 @@ REPO = Path(__file__).resolve().parent.parent
 OUT = ROOT / "akylai_tts"
 REFS = ROOT / "emolia_refs"
 BASE = os.environ.get("AKYLAI_BASE", "https://akylai.com/api/v1")
+# How people really call a speaker. In every positive batch, so long phrases never crowd them out.
+CORE_POSITIVE = ["Акылай", "Акылай!", "Акылай?", "Акылай, Акылай", "Эй, Акылай", "Салам, Акылай"]
 SHARDS = ["EN-B{:06d}_yodas", "DE-B{:06d}_yodas", "FR-B{:06d}_yodas", "KO-B{:06d}_yodas",
           "JA-B{:06d}_yodas", "ZH-B{:06d}_standard"]
 
@@ -78,34 +83,107 @@ def refs(args):
     print(f"{len(rows)} reference speakers in {index}")
 
 
-# ---------- cutting one long TTS result into phrases ----------
-def split_pauses(x: np.ndarray, n: int, frame: int = SR // 100, min_gap_ms: int = 120,
-                 rel_db: float = -35.0) -> list[np.ndarray] | None:
-    """Cut x into n phrases at its n-1 longest pauses (commas inside a phrase give shorter ones)."""
+# ---------- cutting one long TTS result into labelled pieces ----------
+# AkylAI does not reliably speak a batch as written: some voices skip, repeat or reorder phrases, and
+# the pause between phrases can be as short as a comma. So the position of a piece says nothing.
+# Instead: cut at every pause, let GigaAM listen to each piece, and label it by what was really said.
+def _letters(t: str) -> str:
+    return "".join(c for c in t.lower() if c.isalpha())
+
+
+def pieces(x: np.ndarray, frame: int = SR // 100, rel_db: float = -35.0, gap_ms: int = 200,
+           max_s: float = 4.0, min_s: float = 0.3) -> list[np.ndarray]:
+    """Speech pieces between pauses >= gap_ms; a piece longer than max_s is split again at shorter pauses."""
     nf = len(x) // frame
+    if nf == 0:
+        return []
     rms = np.sqrt((x[:nf * frame].reshape(nf, frame) ** 2).mean(1) + 1e-12)
     voiced = 20 * np.log10(rms / (np.percentile(rms, 95) + 1e-12)) > rel_db
-    idx = np.flatnonzero(voiced)
-    if len(idx) == 0:
-        return None
-    gaps = []                                           # (length, start_frame, end_frame) inside speech
-    run_start = None
-    for i in range(idx[0], idx[-1] + 1):
-        if not voiced[i] and run_start is None:
-            run_start = i
-        elif voiced[i] and run_start is not None:
-            if (i - run_start) * 10 >= min_gap_ms:
-                gaps.append((i - run_start, run_start, i))
-            run_start = None
-    if len(gaps) < n - 1:
-        return None
-    cuts = sorted(gaps, reverse=True)[:n - 1]
-    bounds = [idx[0]] + [c for g in sorted(cuts, key=lambda g: g[1]) for c in g[1:]] + [idx[-1] + 1]
-    pad = 5                                             # 50 ms
-    segs = [x[max(0, s - pad) * frame:(e + pad) * frame] for s, e in zip(bounds[::2], bounds[1::2])]
-    if any(not (0.3 * SR <= len(s) <= 6 * SR) for s in segs):
-        return None
-    return segs
+    out, start, quiet = [], None, 0
+    for i, v in enumerate(list(voiced) + [False] * (gap_ms // 10 + 1)):
+        if v:
+            start = i if start is None else start
+            quiet = 0
+        elif start is not None:
+            quiet += 1
+            if quiet * 10 >= gap_ms:
+                end = i - quiet + 1
+                seg = x[max(0, start - 5) * frame:min(nf, end + 5) * frame]      # 50 ms margin
+                if len(seg) > max_s * SR and gap_ms > 60:
+                    out += pieces(seg, frame, rel_db, gap_ms // 2, max_s, min_s)
+                elif len(seg) >= min_s * SR:
+                    out.append(seg)
+                start, quiet = None, 0
+    return out
+
+
+def ends_with_wake_word(heard: str, min_ratio: float = 0.8) -> bool:
+    """«... Акылай» - last word, or the last two joined (ASR often writes "акыл ай")."""
+    import difflib
+    words = heard.lower().split()
+    tails = [_letters(words[-1]), _letters("".join(words[-2:]))] if words else []
+    return any(difflib.SequenceMatcher(None, t, "акылай").ratio() >= min_ratio for t in tails)
+
+
+def keep(kind: str, heard: str) -> bool:
+    if kind == "positive":
+        return ends_with_wake_word(heard)
+    from akylai.verifier import wake_word_score
+    # confusable / general batches never contain «Акылай» in the text (03 checks false.json),
+    # so any real speech is a valid negative; the score check is only a guard against TTS surprises
+    return len(_letters(heard)) >= 2 and wake_word_score(heard) < 0.95
+
+
+_ASR = None
+
+
+def _asr():
+    """GigaAM (already used by the repo's verifier). It calls `ffmpeg`, so put the bundled one on PATH."""
+    global _ASR
+    if _ASR is None:
+        import shutil
+        if not shutil.which("ffmpeg"):
+            import imageio_ffmpeg
+            d = ROOT / "bin"
+            d.mkdir(parents=True, exist_ok=True)
+            if not (d / "ffmpeg.exe").exists() and not (d / "ffmpeg").exists():
+                shutil.copy(imageio_ffmpeg.get_ffmpeg_exe(), d / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
+            os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
+        from akylai.verifier import GigaAMVerifier
+        _ASR = GigaAMVerifier()
+    return _ASR
+
+
+def write_batch(name: str, kind: str, x: np.ndarray, phrases: list[str], verify: bool = True) -> tuple[int, int]:
+    """Keep the raw batch (paid for; `recut` can redo this later), then save every piece that GigaAM
+    confirms (positive: ends in «Акылай»; others: speech without it). Returns (kept, rejected)."""
+    raw = OUT / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    A.save(raw / f"{name}__{kind}.wav", x)
+    (raw / f"{name}__{kind}.txt").write_text("\n".join(phrases), encoding="utf-8")
+    (OUT / kind).mkdir(exist_ok=True)
+    for old in (OUT / kind).glob(f"{name}_[0-9][0-9][0-9].wav"):
+        old.unlink()                                    # recut must not leave stale pieces behind
+    kept, log = 0, []
+    segs = pieces(x)
+    for i, seg in enumerate(segs):
+        heard = _asr().transcribe(seg) if verify else ""
+        ok = not verify or keep(kind, heard)
+        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {len(seg) / SR:4.2f}s | {heard}")
+        if ok:
+            A.save(OUT / kind / f"{name}_{i:03d}.wav", seg)
+            kept += 1
+    (OUT / kind / f"{name}.txt").write_text("\n".join(log), encoding="utf-8")
+    return kept, len(segs) - kept
+
+
+def recut(args):
+    """Re-cut saved raw batches (no API calls), e.g. after changing the cutting settings."""
+    for t in sorted((OUT / "raw").glob("*.txt")):
+        name, kind = t.stem.split("__")
+        phrases = t.read_text(encoding="utf-8").split("\n")
+        kept, bad = write_batch(name, kind, A.load(t.with_suffix(".wav")), phrases, verify=not args.no_verify)
+        print(f"  {name} {kind}: {kept} clips kept, {bad} rejected")
 
 
 # ---------- step 2: AkylAI API ----------
@@ -119,18 +197,30 @@ class Api:
         self.s.headers["Authorization"] = f"Bearer {key}"
 
     def call(self, method, path, **kw):
-        while True:
-            r = self.s.request(method, path if path.startswith("http") else BASE + path, timeout=300, **kw)
+        import uuid
+        import requests
+        if method == "POST":                            # a retried POST is answered once, never charged twice
+            kw["headers"] = {**kw.get("headers", {}), "Idempotency-Key": str(uuid.uuid4())}
+        for attempt in range(8):
+            try:
+                r = self.s.request(method, path if path.startswith("http") else BASE + path, timeout=300, **kw)
+            except (requests.ConnectionError, requests.Timeout):
+                time.sleep(30)                          # network hiccup
+                continue
             if r.status_code == 429:
                 time.sleep(int(r.headers.get("Retry-After", "5")))
                 continue
-            if r.status_code == 503:
-                time.sleep(30)
+            if r.status_code >= 500 or (r.status_code == 409 and "idempotency_in_progress" in r.text):
+                time.sleep(30)                          # server hiccup (502/503 pages are not JSON)
                 continue
             if r.status_code >= 400:
-                err = r.json().get("error", {})
+                try:
+                    err = r.json().get("error", {})
+                except ValueError:
+                    err = {"message": r.text[:200]}
                 raise RuntimeError(f"{r.status_code} {err.get('code')}: {err.get('message')} {err.get('details', '')}")
             return r
+        raise RuntimeError(f"{method} {path}: AkylAI kept failing, try again later")
 
     def wait(self, job):
         while job["status"] in ("queued", "processing"):
@@ -157,7 +247,15 @@ def gen(args):
 
     if args.system:
         vs = api.call("GET", "/voices", params={"language": "ky"}).json()["voices"]
-        voices = [(f"sys_{v['name']}", v["id"], None) for v in vs if v["type"] == "system" and v["available"]]
+        voices, seen = [], set()
+        for v in vs:
+            if v["type"] != "system" or not v["available"]:
+                continue
+            name = f"sys_{v['name']}"
+            if name in seen:                            # several system voices share a name (Asel, Azamat ...)
+                name += "_" + v["id"][-6:]
+            seen.add(name)
+            voices.append((name, v["id"], None))
     else:
         if not args.consent:
             raise SystemExit("cloning needs --consent: AkylAI asks you to confirm you have the right to clone "
@@ -172,24 +270,20 @@ def gen(args):
         try:
             if ref is not None:                                         # clone, use, delete
                 with (REFS / ref["path"]).open("rb") as f:
-                    job = api.call("POST", "/voices", files={"file": (ref["path"], f, "audio/mpeg")},
+                    job = api.call("POST", "/voices", files={"file": (ref["path"], f.read(), "audio/mpeg")},
                                    data={"name": name[:100], "gender": ref["gender"], "language": "ky",
                                          "consent": "true"}).json()
                 voice_id = api.wait(job)["result"]["voice"]["id"]
             for kind, pool, n in batches:
                 if n <= 0:
                     continue
-                phrases = rng.sample(pool, min(n, len(pool)))
+                core = [p for p in CORE_POSITIVE if p in pool] if kind == "positive" else []
+                rest = [p for p in pool if p not in core]
+                phrases = core[:n] + rng.sample(rest, min(n - len(core[:n]), len(rest)))
+                rng.shuffle(phrases)
                 text = "\n\n".join(p if p[-1] in ".!?…" else p + "." for p in phrases)
-                segs = split_pauses(api.tts(text, voice_id), len(phrases))
-                if segs is None:
-                    print(f"  {name} {kind}: could not cut into {len(phrases)} phrases, batch dropped")
-                    continue
-                (OUT / kind).mkdir(exist_ok=True)
-                for i, s in enumerate(segs):
-                    A.save(OUT / kind / f"{name}_{i:03d}.wav", s)
-                (OUT / kind / f"{name}.txt").write_text("\n".join(phrases), encoding="utf-8")
-                print(f"  {name} {kind}: {len(segs)} clips")
+                kept, bad = write_batch(name, kind, api.tts(text, voice_id), phrases, verify=not args.no_verify)
+                print(f"  {name} {kind}: {kept} clips kept, {bad} rejected")
         except RuntimeError as e:
             print(f"  {name}: {e}")
             if "limit_reached" in str(e):                               # monthly quota gone
@@ -224,8 +318,11 @@ def main():
     g.add_argument("--n-conf", type=int, default=20, help="confusable phrases per voice (one TTS job)")
     g.add_argument("--n-neg", type=int, default=10, help="general phrases per voice (one TTS job)")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--no-verify", action="store_true", help="skip the GigaAM check of every clip")
+    rc = sub.add_parser("recut", help="re-cut saved raw batches without calling the API")
+    rc.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
-    {"refs": refs, "gen": gen}[args.cmd](args)
+    {"refs": refs, "gen": gen, "recut": recut}[args.cmd](args)
 
 
 if __name__ == "__main__":

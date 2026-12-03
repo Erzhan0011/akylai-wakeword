@@ -18,14 +18,27 @@ def _sil(s):
     return np.zeros(int(s * 16000), np.float32)
 
 
-def test_split_pauses_ignores_comma_pauses():
-    # 3 phrases; the first has a short "comma" pause inside ("Эй, Акылай")
-    x = np.concatenate([_sil(.3), _speech(.3), _sil(.15), _speech(.6), _sil(.7),
-                        _speech(.9), _sil(.8), _speech(1.0), _sil(.3)])
-    segs = av.split_pauses(x, 3)
-    assert segs is not None and len(segs) == 3
+def test_pieces_cut_at_pauses_and_keep_short_comma_pauses_inside():
+    # "Эй, Акылай" (comma pause 150 ms stays inside) / long pause / two more phrases
+    x = np.concatenate([_sil(.3), _speech(.3), _sil(.15), _speech(.6), _sil(.5),
+                        _speech(.9), _sil(.4), _speech(1.0), _sil(.3)])
+    segs = av.pieces(x)
+    assert len(segs) == 3
     assert abs(len(segs[0]) / 16000 - (0.3 + 0.15 + 0.6 + 0.1)) < 0.05
 
 
-def test_split_pauses_rejects_too_few_pauses():
-    assert av.split_pauses(np.concatenate([_speech(1), _sil(.5), _speech(1)]), 3) is None
+def test_pieces_split_long_run_on_speech_again():
+    # fast voice: 6 phrases with only 100 ms pauses -> one 6 s piece at 200 ms, split again
+    x = np.concatenate([np.concatenate([_speech(.9), _sil(.1)]) for _ in range(6)])
+    segs = av.pieces(x)
+    assert len(segs) >= 2 and all(len(s) <= 4 * 16000 for s in segs)
+
+
+def test_labels_by_what_was_heard():
+    assert av.keep("positive", "эй акылай")
+    assert av.keep("positive", "тез акыл ай")                   # ASR split the word
+    assert not av.keep("positive", "акылай кечиресиз")          # wake word not at the end
+    assert not av.keep("positive", "мен бул жакта")
+    assert av.keep("confusable", "эй абылай")
+    assert not av.keep("confusable", "эй акылай")
+    assert not av.keep("negative", "")
