@@ -22,7 +22,7 @@ sentencepiece
 # speaker-grouped split (script 02)
 speechbrain
 
-# cutting speech into single words (script 09_split_words.py)
+# cutting speech into single words (script 09_split_words.py) / real noise from videos (prep_real_noise.py)
 yt-dlp                 # downloads only the wanted section of a video
 imageio-ffmpeg         # ships an ffmpeg binary; skip it if ffmpeg is already in your PATH
 

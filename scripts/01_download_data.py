@@ -143,7 +143,7 @@ def download_repo(repo: str, real: int, rows: list, max_rows: int | None, retrie
             r["split"] = None
 
 
-def add_local(folder: Path, label: int, kind: str, real: int, rows: list):
+def add_local(folder: Path, label: int, kind: str, real: int, rows: list, split: str | None = None):
     old = load_meta(META) if META.exists() else pd.DataFrame(columns=COLUMNS)
     for s in old[old.path.str.startswith(f"local__{folder.name}/")].source.unique():
         if Path(s.removeprefix("local:")).resolve() != folder.resolve():
@@ -161,7 +161,7 @@ def add_local(folder: Path, label: int, kind: str, real: int, rows: list):
             rel += ".wav"                                                    # 1.mp3 -> 1.mp3.wav, not 1.wav
         A.save(CLIPS_DIR / rel, x)
         rows.append(dict(path=rel, label=label, kind=kind, source=f"local:{folder}", real=real,
-                         wake_end_ms=None, text=None, split=None, group=None, duration_ms=int(len(x) / 16)))
+                         wake_end_ms=None, text=None, split=split, group=None, duration_ms=int(len(x) / 16)))
 
 
 def main():
@@ -172,12 +172,14 @@ def main():
     ap.add_argument("--label", type=int, default=0)
     ap.add_argument("--kind", default="negative", choices=["positive", "negative", "confusable", "background"])
     ap.add_argument("--real", type=int, default=1)
+    ap.add_argument("--split", choices=["train", "val", "test"],
+                    help="put --local-dir clips straight into this split (otherwise they need 02 / a split)")
     args = ap.parse_args()
     ensure_dirs()
 
     rows: list = []
     if args.local_dir:
-        add_local(args.local_dir, args.label, args.kind, args.real, rows)
+        add_local(args.local_dir, args.label, args.kind, args.real, rows, args.split)
     else:
         for repo in args.datasets:
             download_repo(repo, DEFAULT_DATASETS.get(repo, 0), rows, args.max_rows_per_file)

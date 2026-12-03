@@ -48,6 +48,8 @@ def make_window(job) -> np.ndarray | None:
         except Exception:
             return None
         end = None if (end_ms is None or np.isnan(end_ms)) else int(end_ms * 16)
+        if end is None and not is_pos and len(x) > WINDOW_SAMPLES:
+            end = int(rng.integers(WINDOW_SAMPLES, len(x) + 1))    # long negative (FLEURS ~10 s): any 2 s, not just the last
         if augment:
             factor_len = len(x)
             x = aug.pre_window(x)
@@ -101,17 +103,21 @@ def main():
     rounds = fcfg["rounds"]
 
     df = load_meta()
-    bg_files = [str(abs_path(p)) for p in df[df.label == -1].path]
-    # long negatives (podcasts, MUSAN) also make good background material
-    bg_files += [str(abs_path(p)) for p in df[(df.label == 0) & (df.duration_ms > 2500) & (df.split == "train")].path]
+    noise = [str(abs_path(p)) for p in df[df.label == -1].path]
     for d in fcfg.get("extra_background_dirs", []):
-        bg_files += [str(p) for p in Path(d).rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3", ".ogg")]
+        noise += [str(p) for p in Path(d).rglob("*") if p.suffix.lower() in (".wav", ".flac", ".mp3", ".ogg")]
+    # long negatives (podcasts, FLEURS, MUSAN) also make good background material (TV / chatter)
+    speech = [str(abs_path(p)) for p in df[(df.label == 0) & (df.duration_ms > 2500) & (df.split == "train")].path]
+    # Files are picked uniformly, so 1500 speech files would drown 50 noise files (~3%).
+    # Repeat the noise list until both halves are about equal -> ~50% noise, ~50% speech.
+    reps = max(1, round(len(speech) / len(noise))) if noise else 1
+    bg_files = noise * reps + speech
+    print(f"background pool: {len(noise)} noise files (x{reps}) + {len(speech)} long speech files")
     aug_cfg = dict(cfg["augment"], rir_dirs=fcfg.get("rir_dirs", []))
-    print(f"background pool: {len(bg_files)} files")
 
     fe = FeatureExtractor()
     rng = np.random.default_rng(args.seed)
-    ctx = mp.get_context("fork") if hasattr(mp, "get_context") else mp
+    ctx = mp.get_context("fork" if "fork" in mp.get_all_start_methods() else "spawn")  # Windows has no fork
     with ctx.Pool(fcfg.get("workers", 4), initializer=_init,
                   initargs=(aug_cfg, bg_files, args.seed, fcfg["normalize_volume"])) as pool:
         for split in args.splits:
