@@ -32,8 +32,13 @@ def main():
     files = [p for p in sorted(args.src.iterdir()) if p.is_file()]
     if not files:
         raise SystemExit(f"no files in {args.src} - drop your noise recordings there first")
+    used = set()
     for p in files:
-        stem = re.sub(r"[^\w\-]+", "_", p.stem, flags=re.ASCII).strip("_")[:40] or "noise"
+        stem = re.sub(r"[^\w\-]+", "_", p.stem).strip("_")[:40] or "noise"   # \w keeps Cyrillic (дождь, пробка)
+        base, i = stem, 2
+        while stem in used:                             # two sources must never write the same clip names
+            stem, i = f"{base}_{i}", i + 1
+        used.add(stem)
         subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000",
                         "-f", "segment", "-segment_time", str(args.seconds),
                         str(args.dst / f"{stem}_%03d.wav")], check=True)

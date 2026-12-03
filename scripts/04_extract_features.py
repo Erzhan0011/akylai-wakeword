@@ -48,6 +48,8 @@ def make_window(job) -> np.ndarray | None:
         except Exception:
             return None
         end = None if (end_ms is None or np.isnan(end_ms)) else int(end_ms * 16)
+        if end is None and not is_pos and len(x) > WINDOW_SAMPLES:
+            end = int(rng.integers(WINDOW_SAMPLES, len(x) + 1))    # long negative (FLEURS ~10 s): any 2 s, not just the last
         if augment:
             factor_len = len(x)
             x = aug.pre_window(x)
