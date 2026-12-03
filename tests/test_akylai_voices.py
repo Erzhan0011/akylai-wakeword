@@ -39,6 +39,31 @@ def test_labels_by_what_was_heard():
     assert av.keep("positive", "тез акыл ай")                   # ASR split the word
     assert not av.keep("positive", "акылай кечиресиз")          # wake word not at the end
     assert not av.keep("positive", "мен бул жакта")
+    assert not av.keep("positive", "эй акыл")                   # cut in the middle of the wake word
     assert av.keep("confusable", "эй абылай")
     assert not av.keep("confusable", "эй акылай")
     assert not av.keep("negative", "")
+
+
+def test_word_spans_positive_ends_at_each_wake_word():
+    words = "салам акылай эй акыл ай акылай кел".split()
+    assert av.word_spans("positive", words, []) == [(0, 1), (2, 4), (5, 5)]      # trailing "кел" is dropped
+
+
+def test_word_spans_negative_follows_the_phrases_and_survives_a_skipped_one():
+    phrases = ["Эй, Абылай", "Чолпонай мектепке кетти", "Кулай", "Аким келди"]
+    words = "эй абылай кулай аким келди".split()                                  # the second was never spoken
+    assert av.word_spans("confusable", words, phrases) == [(0, 1), (2, 2), (3, 4)]
+
+
+def test_write_batch_uses_the_cutting_that_keeps_more(tmp_path, monkeypatch):
+    a, b = _speech(.5), _speech(.6)
+    heard = {len(a): "эй акылай", len(b): "кел"}
+    asr = type("Asr", (), {"transcribe": lambda self, seg: heard[len(seg)]})()
+    monkeypatch.setattr(av, "OUT", tmp_path)
+    monkeypatch.setattr(av, "_asr", lambda: asr)
+    for by_words, by_pauses in (([a, a, b], [a]), ([b], [a, a, b])):
+        monkeypatch.setattr(av, "pieces_by_words", lambda *_: by_words)
+        monkeypatch.setattr(av, "pieces", lambda *_: by_pauses)
+        assert av.write_batch("v", "positive", _speech(1), ["x"] * 5) == (2, 1)
+        assert len(list((tmp_path / "positive").glob("*.wav"))) == 2

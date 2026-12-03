@@ -13,8 +13,8 @@
 The speaker id is kept in refs.csv and in every file name, so a speaker is never cloned twice, and
 done.txt lets an interrupted run continue where it stopped.
 Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases. AkylAI may
-skip, repeat or reorder phrases in a batch, so the result is cut at every pause and each piece is labelled
-by what GigaAM hears: in a positive batch a piece is kept if it ends in «Акылай», in the other batches
+skip, repeat or reorder phrases in a batch, so the result is cut by GigaAM's word times (or at the pauses,
+if that gives more clips) and each piece is labelled by what GigaAM hears: in a positive batch a piece is kept if it ends in «Акылай», in the other batches
 if it is speech without «Акылай». The raw batch is always kept
 in work/akylai_tts/raw/, so `recut` can redo the cutting later without paying again.
 """
@@ -86,7 +86,8 @@ def refs(args):
 # ---------- cutting one long TTS result into labelled pieces ----------
 # AkylAI does not reliably speak a batch as written: some voices skip, repeat or reorder phrases, and
 # the pause between phrases can be as short as a comma. So the position of a piece says nothing.
-# Instead: cut at every pause, let GigaAM listen to each piece, and label it by what was really said.
+# Instead: cut where GigaAM says the words are (fast voices have no pauses) or at every pause, let GigaAM
+# listen to each piece, and label it by what was really said.
 def _letters(t: str) -> str:
     return "".join(c for c in t.lower() if c.isalpha())
 
@@ -118,11 +119,12 @@ def pieces(x: np.ndarray, frame: int = SR // 100, rel_db: float = -35.0, gap_ms:
 
 
 def ends_with_wake_word(heard: str, min_ratio: float = 0.8) -> bool:
-    """«... Акылай» - last word, or the last two joined (ASR often writes "акыл ай")."""
+    """«... Акылай» - last word, or the last two joined (ASR often writes "акыл ай").
+    The ratio must be above min_ratio: a cut-off "акыл" or "алай" scores exactly 0.8."""
     import difflib
     words = heard.lower().split()
     tails = [_letters(words[-1]), _letters("".join(words[-2:]))] if words else []
-    return any(difflib.SequenceMatcher(None, t, "акылай").ratio() >= min_ratio for t in tails)
+    return any(difflib.SequenceMatcher(None, t, "акылай").ratio() > min_ratio for t in tails)
 
 
 def keep(kind: str, heard: str) -> bool:
@@ -154,9 +156,69 @@ def _asr():
     return _ASR
 
 
+def word_spans(kind: str, words: list[str], phrases: list[str]) -> list[tuple[int, int]]:
+    """(first, last) word index of every phrase found in the transcript of a whole batch."""
+    if kind == "positive":                              # every phrase ends with the wake word
+        out, a = [], 0
+        for i, w in enumerate(words):
+            split = i > a and len(_letters(words[i - 1] + w)) <= 8 and ends_with_wake_word(words[i - 1] + w)
+            if ends_with_wake_word(w) or split:         # split: ASR wrote "акыл ай"
+                out.append((a, i))
+                a = i + 1
+        return out
+    import difflib
+    heard = "".join(map(_letters, words))
+    owner = [i for i, w in enumerate(words) for _ in _letters(w)]          # letter -> word
+    text = "".join(map(_letters, phrases))
+    at = {}                                                                # letter of text -> word
+    for b in difflib.SequenceMatcher(None, text, heard, autojunk=False).get_matching_blocks():
+        at.update((b.a + k, owner[b.b + k]) for k in range(b.size))
+    out, pos = [], 0
+    for p in phrases:
+        hit = [at[c] for c in range(pos, pos + len(_letters(p))) if c in at]
+        pos += len(_letters(p))
+        if hit and (not out or min(hit) > out[-1][1]):
+            out.append((min(hit), max(hit)))
+    return out
+
+
+def pieces_by_words(x: np.ndarray, kind: str, phrases: list[str], min_s: float = 0.3,
+                    max_s: float = 6.0) -> list[np.ndarray]:
+    """Cut a batch between words, using GigaAM's word times: works for voices that make no pauses."""
+    frame = SR // 100
+    nf = len(x) // frame
+    if nf < 3:
+        return []
+    level = np.convolve(np.sqrt((x[:nf * frame].reshape(nf, frame) ** 2).mean(1)), np.ones(3) / 3, "same")
+
+    def quietest(t: float, r: float = 0.12) -> float:   # word times are ~40 ms coarse: snap to the dip nearby
+        a, b = max(0, int((t - r) * 100)), min(nf, int((t + r) * 100) + 1)
+        return (a + int(np.argmin(level[a:b]))) / 100 if b > a else t
+
+    asr, total = _asr(), len(x) / SR
+    tmp = os.path.join(asr._tmp, "batch.wav")
+    words, s = [], 0.0
+    while s < total - 0.2:                              # GigaAM takes short audio only: ~17 s at a time
+        e = total if total - s <= 20 else quietest(s + 17, 3.0)
+        A.save(tmp, x[int(s * SR):int(e * SR)])
+        res = asr.model.transcribe(tmp, word_timestamps=True, language=asr.language)["raw"]
+        words += [(w.text, w.start + s, w.end + s) for w in res.words or []]
+        s = e
+    out = []
+    for a, b in word_spans(kind, [w[0] for w in words], phrases):
+        t0 = quietest((words[a - 1][2] + words[a][1]) / 2) if a else max(0.0, words[a][1] - 0.1)
+        t1 = quietest((words[b][2] + words[b + 1][1]) / 2) if b + 1 < len(words) else min(total, words[b][2] + 0.1)
+        seg = x[int(t0 * SR):int(t1 * SR)]
+        if min_s * SR <= len(seg) <= max_s * SR:
+            out.append(seg)
+    return out
+
+
 def write_batch(name: str, kind: str, x: np.ndarray, phrases: list[str], verify: bool = True) -> tuple[int, int]:
     """Keep the raw batch (paid for; `recut` can redo this later), then save every piece that GigaAM
-    confirms (positive: ends in «Акылай»; others: speech without it). Returns (kept, rejected)."""
+    confirms (positive: ends in «Акылай»; others: speech without it). Returns (kept, rejected).
+
+    Cut by word times first; unless that found every phrase, also cut at the pauses and use the better one."""
     raw = OUT / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     A.save(raw / f"{name}__{kind}.wav", x)
@@ -164,17 +226,22 @@ def write_batch(name: str, kind: str, x: np.ndarray, phrases: list[str], verify:
     (OUT / kind).mkdir(exist_ok=True)
     for old in (OUT / kind).glob(f"{name}_[0-9][0-9][0-9].wav"):
         old.unlink()                                    # recut must not leave stale pieces behind
-    kept, log = 0, []
-    segs = pieces(x)
-    for i, seg in enumerate(segs):
-        heard = _asr().transcribe(seg) if verify else ""
-        ok = not verify or keep(kind, heard)
-        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {len(seg) / SR:4.2f}s | {heard}")
+    best, kept = [], -1                                 # [(piece, heard, ok)]
+    for cut in ((lambda: pieces_by_words(x, kind, phrases)), (lambda: pieces(x))) if verify else (lambda: pieces(x),):
+        heard = [(seg, _asr().transcribe(seg) if verify else "") for seg in cut()]
+        checked = [(seg, h, not verify or keep(kind, h)) for seg, h in heard]
+        n = sum(ok for *_, ok in checked)
+        if n > kept:
+            best, kept = checked, n
+        if kept >= len(phrases):
+            break
+    log = []
+    for i, (seg, h, ok) in enumerate(best):
+        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {len(seg) / SR:4.2f}s | {h}")
         if ok:
             A.save(OUT / kind / f"{name}_{i:03d}.wav", seg)
-            kept += 1
     (OUT / kind / f"{name}.txt").write_text("\n".join(log), encoding="utf-8")
-    return kept, len(segs) - kept
+    return kept, len(best) - kept
 
 
 def recut(args):
