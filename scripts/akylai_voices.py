@@ -12,8 +12,10 @@
 
 The speaker id is kept in refs.csv and in every file name, so a speaker is never cloned twice, and
 done.txt lets an interrupted run continue where it stopped.
-Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases and the
-result is cut at the pauses. A batch that cannot be cut into exactly that many phrases is dropped.
+Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases. The result is
+cut at the pauses that best fit each phrase's length, and every piece is checked with GigaAM speech
+recognition: a piece whose text does not match its phrase is thrown away. The raw batch is always kept
+in work/akylai_tts/raw/, so `recut` can redo the cutting later without paying again.
 """
 import _common  # noqa: F401
 import argparse
@@ -79,33 +81,140 @@ def refs(args):
 
 
 # ---------- cutting one long TTS result into phrases ----------
-def split_pauses(x: np.ndarray, n: int, frame: int = SR // 100, min_gap_ms: int = 120,
+def _letters(t: str) -> str:
+    return "".join(c for c in t.lower() if c.isalpha())
+
+
+def split_pauses(x: np.ndarray, n: int, weights=None, frame: int = SR // 100, min_gap_ms: int = 80,
                  rel_db: float = -35.0) -> list[np.ndarray] | None:
-    """Cut x into n phrases at its n-1 longest pauses (commas inside a phrase give shorter ones)."""
+    """Cut x into n phrases at pauses, picking the pauses so each piece's length fits its phrase.
+
+    The TTS pause between phrases is barely longer than a comma pause, so "the n-1 longest pauses"
+    cuts in the wrong places. Instead a small DP picks n-1 pauses whose pieces best match the
+    expected durations (proportional to `weights`, e.g. letters per phrase; equal if None).
+    """
     nf = len(x) // frame
     rms = np.sqrt((x[:nf * frame].reshape(nf, frame) ** 2).mean(1) + 1e-12)
     voiced = 20 * np.log10(rms / (np.percentile(rms, 95) + 1e-12)) > rel_db
     idx = np.flatnonzero(voiced)
     if len(idx) == 0:
         return None
-    gaps = []                                           # (length, start_frame, end_frame) inside speech
-    run_start = None
-    for i in range(idx[0], idx[-1] + 1):
-        if not voiced[i] and run_start is None:
-            run_start = i
-        elif voiced[i] and run_start is not None:
-            if (i - run_start) * 10 >= min_gap_ms:
-                gaps.append((i - run_start, run_start, i))
-            run_start = None
-    if len(gaps) < n - 1:
+    a0, a1 = idx[0], idx[-1] + 1
+    gaps, run = [], None                                # (start_frame, end_frame) of pauses inside speech
+    for i in range(a0, a1):
+        if not voiced[i] and run is None:
+            run = i
+        elif voiced[i] and run is not None:
+            if (i - run) * 10 >= min_gap_ms:
+                gaps.append((run, i))
+            run = None
+    m = len(gaps)
+    if m < n - 1:
         return None
-    cuts = sorted(gaps, reverse=True)[:n - 1]
-    bounds = [idx[0]] + [c for g in sorted(cuts, key=lambda g: g[1]) for c in g[1:]] + [idx[-1] + 1]
+    w = np.ones(n) if weights is None else np.maximum(np.asarray(weights, float), 1.0)
+    starts = [a0] + [g[1] for g in gaps]                # piece after gap j starts at starts[j + 1]
+    ends = [g[0] for g in gaps] + [a1]                  # piece ending at gap j ends at ends[j]
+    bonus = [0.3 * np.log(g[1] - g[0]) for g in gaps] + [0.0]   # prefer longer pauses a little
+    best = None
+    for scale in (0.7, 0.75, 0.8, 0.85, 0.9, 0.95):    # share of the batch that is speech, not pause
+        exp = (a1 - a0) * scale * w / w.sum()
+        D = np.full((n, m + 1), np.inf)
+        P = np.zeros((n, m + 1), int)
+        D[0] = [((ends[j] - a0 - exp[0]) / exp[0]) ** 2 - bonus[j] for j in range(m + 1)]
+        for k in range(1, n):
+            for j in range(k, m + 1):
+                for i in range(k - 1, j):
+                    c = D[k - 1][i] + ((ends[j] - starts[i + 1] - exp[k]) / exp[k]) ** 2 - bonus[j]
+                    if c < D[k][j]:
+                        D[k][j], P[k][j] = c, i
+        if best is None or D[n - 1][m] < best[0]:
+            seq = [m]
+            for k in range(n - 1, 0, -1):
+                seq.append(P[k][seq[-1]])
+            best = (D[n - 1][m], seq[::-1])
+    if not np.isfinite(best[0]):
+        return None
     pad = 5                                             # 50 ms
-    segs = [x[max(0, s - pad) * frame:(e + pad) * frame] for s, e in zip(bounds[::2], bounds[1::2])]
+    segs, s0 = [], a0
+    for j in best[1]:
+        segs.append(x[max(0, s0 - pad) * frame:(ends[j] + pad) * frame])
+        s0 = starts[j + 1] if j < m else a1
     if any(not (0.3 * SR <= len(s) <= 6 * SR) for s in segs):
         return None
     return segs
+
+
+def cut(x: np.ndarray, phrases: list[str]) -> list[np.ndarray] | None:
+    weights = [len(_letters(p)) for p in phrases]
+    for rel_db in (-35.0, -30.0, -40.0):
+        segs = split_pauses(x, len(phrases), weights, rel_db=rel_db)
+        if segs is not None:
+            return segs
+    return None
+
+
+_ASR = None
+
+
+def _asr():
+    """GigaAM (already used by the repo's verifier). It calls `ffmpeg`, so put the bundled one on PATH."""
+    global _ASR
+    if _ASR is None:
+        import shutil
+        if not shutil.which("ffmpeg"):
+            import imageio_ffmpeg
+            d = ROOT / "bin"
+            d.mkdir(parents=True, exist_ok=True)
+            if not (d / "ffmpeg.exe").exists() and not (d / "ffmpeg").exists():
+                shutil.copy(imageio_ffmpeg.get_ffmpeg_exe(), d / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
+            os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
+        from akylai.verifier import GigaAMVerifier
+        _ASR = GigaAMVerifier()
+    return _ASR
+
+
+def matches(heard: str, phrase: str, min_ratio: float = 0.75) -> bool:
+    import difflib
+    h, p = _letters(heard), _letters(phrase)
+    if len(h) > 1.2 * len(p) + 1:                       # a neighbour's word leaked in ("... акылай акылай")
+        return False
+    return difflib.SequenceMatcher(None, h, p).ratio() >= min_ratio
+
+
+def write_batch(name: str, kind: str, x: np.ndarray, phrases: list[str], verify: bool = True) -> tuple[int, int]:
+    """Keep the raw batch (paid for; re-cut later with `recut`), save one wav per phrase.
+
+    With verify, every piece is transcribed and kept only if the text matches its phrase.
+    Returns (kept, rejected)."""
+    raw = OUT / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    A.save(raw / f"{name}__{kind}.wav", x)
+    (raw / f"{name}__{kind}.txt").write_text("\n".join(phrases), encoding="utf-8")
+    for old in (OUT / kind).glob(f"{name}_[0-9][0-9][0-9].wav"):
+        old.unlink()                                    # recut must not leave stale pieces behind
+    segs = cut(x, phrases)
+    if segs is None:
+        return 0, len(phrases)
+    (OUT / kind).mkdir(exist_ok=True)
+    kept, log = 0, []
+    for i, (seg, phrase) in enumerate(zip(segs, phrases)):
+        heard = _asr().transcribe(seg) if verify else ""
+        ok = not verify or matches(heard, phrase)
+        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {phrase} | {heard}")
+        if ok:
+            A.save(OUT / kind / f"{name}_{i:03d}.wav", seg)
+            kept += 1
+    (OUT / kind / f"{name}.txt").write_text("\n".join(log), encoding="utf-8")
+    return kept, len(phrases) - kept
+
+
+def recut(args):
+    """Re-cut saved raw batches (no API calls), e.g. after changing the cutting settings."""
+    for t in sorted((OUT / "raw").glob("*.txt")):
+        name, kind = t.stem.split("__")
+        phrases = t.read_text(encoding="utf-8").split("\n")
+        kept, bad = write_batch(name, kind, A.load(t.with_suffix(".wav")), phrases, verify=not args.no_verify)
+        print(f"  {name} {kind}: {kept} clips kept, {bad} rejected")
 
 
 # ---------- step 2: AkylAI API ----------
@@ -181,15 +290,8 @@ def gen(args):
                     continue
                 phrases = rng.sample(pool, min(n, len(pool)))
                 text = "\n\n".join(p if p[-1] in ".!?…" else p + "." for p in phrases)
-                segs = split_pauses(api.tts(text, voice_id), len(phrases))
-                if segs is None:
-                    print(f"  {name} {kind}: could not cut into {len(phrases)} phrases, batch dropped")
-                    continue
-                (OUT / kind).mkdir(exist_ok=True)
-                for i, s in enumerate(segs):
-                    A.save(OUT / kind / f"{name}_{i:03d}.wav", s)
-                (OUT / kind / f"{name}.txt").write_text("\n".join(phrases), encoding="utf-8")
-                print(f"  {name} {kind}: {len(segs)} clips")
+                kept, bad = write_batch(name, kind, api.tts(text, voice_id), phrases, verify=not args.no_verify)
+                print(f"  {name} {kind}: {kept} clips kept, {bad} rejected")
         except RuntimeError as e:
             print(f"  {name}: {e}")
             if "limit_reached" in str(e):                               # monthly quota gone
@@ -224,8 +326,11 @@ def main():
     g.add_argument("--n-conf", type=int, default=20, help="confusable phrases per voice (one TTS job)")
     g.add_argument("--n-neg", type=int, default=10, help="general phrases per voice (one TTS job)")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--no-verify", action="store_true", help="skip the GigaAM check of every clip")
+    rc = sub.add_parser("recut", help="re-cut saved raw batches without calling the API")
+    rc.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
-    {"refs": refs, "gen": gen}[args.cmd](args)
+    {"refs": refs, "gen": gen, "recut": recut}[args.cmd](args)
 
 
 if __name__ == "__main__":

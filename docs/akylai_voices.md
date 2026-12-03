@@ -107,15 +107,19 @@ Then retrain: `04_extract_features.py` → `05_train.py --steps 6000` → `06_ev
   voices per month**. Teammate 1's first test shows which one in the usage line. If it's per month,
   give each person about 6 voices.
 - **System voices** cost audio minutes but no clones.
-- **Why phrases are batched:** one long job is spoken and cut at the pauses, which saves minutes.
-  A batch that can't be cut into exactly that many phrases is dropped (the script says so), never guessed.
+- **Why phrases are batched:** one long job is spoken and then cut into phrases, which saves minutes.
+  Each piece is checked with GigaAM speech recognition (downloaded once on the first run, runs on your
+  PC, free). A piece whose text doesn't match its phrase is thrown away. Expect about 18 of 20 kept.
+- **Nothing paid for is lost:** the uncut audio stays in `work/akylai_tts/raw/`.
+  `python scripts/akylai_voices.py recut` redoes the cutting without calling the API.
 
 ## Check before handing over
 
 - Listen to about 10 clips from `work/akylai_tts/positive/`. Each must be one phrase ending in «Акылай»,
   not cut off and not two phrases together.
-- `<speaker>.txt` next to the clips lists the phrases in order.
-- Many "batch dropped" lines, or bad cuts: stop and tell whoever maintains the script.
+- `<speaker>.txt` next to the clips shows `OK` / `BAD`, the phrase, and what speech recognition heard.
+- `gen` prints `N clips kept, M rejected` per batch. Many rejected (more than about 5 of 20): stop and tell
+  whoever maintains the script.
 
 ## Errors
 

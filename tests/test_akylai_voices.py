@@ -29,3 +29,10 @@ def test_split_pauses_ignores_comma_pauses():
 
 def test_split_pauses_rejects_too_few_pauses():
     assert av.split_pauses(np.concatenate([_speech(1), _sil(.5), _speech(1)]), 3) is None
+
+
+def test_matches_rejects_neighbour_leak_and_wrong_phrase():
+    assert av.matches("тез акыл ай", "Тез, Акылай")                     # ASR word split is fine
+    assert not av.matches("жардам берчи акылай акылай", "Жардам берчи, Акылай")
+    assert not av.matches("кечиресиз акылай", "Акылай")
+    assert not av.matches("мен бул жакта", "Угуп жатасыңбы, Акылай")
