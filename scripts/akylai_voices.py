@@ -12,9 +12,10 @@
 
 The speaker id is kept in refs.csv and in every file name, so a speaker is never cloned twice, and
 done.txt lets an interrupted run continue where it stopped.
-Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases. The result is
-cut at the pauses that best fit each phrase's length, and every piece is checked with GigaAM speech
-recognition: a piece whose text does not match its phrase is thrown away. The raw batch is always kept
+Quota: each TTS job is billed in whole minutes, so one job speaks a whole batch of phrases. AkylAI may
+skip, repeat or reorder phrases in a batch, so the result is cut at every pause and each piece is labelled
+by what GigaAM hears: in a positive batch a piece is kept if it ends in «Акылай», in the other batches
+if it is speech without «Акылай». The raw batch is always kept
 in work/akylai_tts/raw/, so `recut` can redo the cutting later without paying again.
 """
 import _common  # noqa: F401
@@ -80,77 +81,55 @@ def refs(args):
     print(f"{len(rows)} reference speakers in {index}")
 
 
-# ---------- cutting one long TTS result into phrases ----------
+# ---------- cutting one long TTS result into labelled pieces ----------
+# AkylAI does not reliably speak a batch as written: some voices skip, repeat or reorder phrases, and
+# the pause between phrases can be as short as a comma. So the position of a piece says nothing.
+# Instead: cut at every pause, let GigaAM listen to each piece, and label it by what was really said.
 def _letters(t: str) -> str:
     return "".join(c for c in t.lower() if c.isalpha())
 
 
-def split_pauses(x: np.ndarray, n: int, weights=None, frame: int = SR // 100, min_gap_ms: int = 80,
-                 rel_db: float = -35.0) -> list[np.ndarray] | None:
-    """Cut x into n phrases at pauses, picking the pauses so each piece's length fits its phrase.
-
-    The TTS pause between phrases is barely longer than a comma pause, so "the n-1 longest pauses"
-    cuts in the wrong places. Instead a small DP picks n-1 pauses whose pieces best match the
-    expected durations (proportional to `weights`, e.g. letters per phrase; equal if None).
-    """
+def pieces(x: np.ndarray, frame: int = SR // 100, rel_db: float = -35.0, gap_ms: int = 200,
+           max_s: float = 4.0, min_s: float = 0.3) -> list[np.ndarray]:
+    """Speech pieces between pauses >= gap_ms; a piece longer than max_s is split again at shorter pauses."""
     nf = len(x) // frame
+    if nf == 0:
+        return []
     rms = np.sqrt((x[:nf * frame].reshape(nf, frame) ** 2).mean(1) + 1e-12)
     voiced = 20 * np.log10(rms / (np.percentile(rms, 95) + 1e-12)) > rel_db
-    idx = np.flatnonzero(voiced)
-    if len(idx) == 0:
-        return None
-    a0, a1 = idx[0], idx[-1] + 1
-    gaps, run = [], None                                # (start_frame, end_frame) of pauses inside speech
-    for i in range(a0, a1):
-        if not voiced[i] and run is None:
-            run = i
-        elif voiced[i] and run is not None:
-            if (i - run) * 10 >= min_gap_ms:
-                gaps.append((run, i))
-            run = None
-    m = len(gaps)
-    if m < n - 1:
-        return None
-    w = np.ones(n) if weights is None else np.maximum(np.asarray(weights, float), 1.0)
-    starts = [a0] + [g[1] for g in gaps]                # piece after gap j starts at starts[j + 1]
-    ends = [g[0] for g in gaps] + [a1]                  # piece ending at gap j ends at ends[j]
-    bonus = [0.3 * np.log(g[1] - g[0]) for g in gaps] + [0.0]   # prefer longer pauses a little
-    best = None
-    for scale in (0.7, 0.75, 0.8, 0.85, 0.9, 0.95):    # share of the batch that is speech, not pause
-        exp = (a1 - a0) * scale * w / w.sum()
-        D = np.full((n, m + 1), np.inf)
-        P = np.zeros((n, m + 1), int)
-        D[0] = [((ends[j] - a0 - exp[0]) / exp[0]) ** 2 - bonus[j] for j in range(m + 1)]
-        for k in range(1, n):
-            for j in range(k, m + 1):
-                for i in range(k - 1, j):
-                    c = D[k - 1][i] + ((ends[j] - starts[i + 1] - exp[k]) / exp[k]) ** 2 - bonus[j]
-                    if c < D[k][j]:
-                        D[k][j], P[k][j] = c, i
-        if best is None or D[n - 1][m] < best[0]:
-            seq = [m]
-            for k in range(n - 1, 0, -1):
-                seq.append(P[k][seq[-1]])
-            best = (D[n - 1][m], seq[::-1])
-    if not np.isfinite(best[0]):
-        return None
-    pad = 5                                             # 50 ms
-    segs, s0 = [], a0
-    for j in best[1]:
-        segs.append(x[max(0, s0 - pad) * frame:(ends[j] + pad) * frame])
-        s0 = starts[j + 1] if j < m else a1
-    if any(not (0.3 * SR <= len(s) <= 6 * SR) for s in segs):
-        return None
-    return segs
+    out, start, quiet = [], None, 0
+    for i, v in enumerate(list(voiced) + [False] * (gap_ms // 10 + 1)):
+        if v:
+            start = i if start is None else start
+            quiet = 0
+        elif start is not None:
+            quiet += 1
+            if quiet * 10 >= gap_ms:
+                end = i - quiet + 1
+                seg = x[max(0, start - 5) * frame:min(nf, end + 5) * frame]      # 50 ms margin
+                if len(seg) > max_s * SR and gap_ms > 60:
+                    out += pieces(seg, frame, rel_db, gap_ms // 2, max_s, min_s)
+                elif len(seg) >= min_s * SR:
+                    out.append(seg)
+                start, quiet = None, 0
+    return out
 
 
-def cut(x: np.ndarray, phrases: list[str]) -> list[np.ndarray] | None:
-    weights = [len(_letters(p)) for p in phrases]
-    for rel_db in (-35.0, -30.0, -40.0):
-        segs = split_pauses(x, len(phrases), weights, rel_db=rel_db)
-        if segs is not None:
-            return segs
-    return None
+def ends_with_wake_word(heard: str, min_ratio: float = 0.8) -> bool:
+    """«... Акылай» - last word, or the last two joined (ASR often writes "акыл ай")."""
+    import difflib
+    words = heard.lower().split()
+    tails = [_letters(words[-1]), _letters("".join(words[-2:]))] if words else []
+    return any(difflib.SequenceMatcher(None, t, "акылай").ratio() >= min_ratio for t in tails)
+
+
+def keep(kind: str, heard: str) -> bool:
+    if kind == "positive":
+        return ends_with_wake_word(heard)
+    from akylai.verifier import wake_word_score
+    # confusable / general batches never contain «Акылай» in the text (03 checks false.json),
+    # so any real speech is a valid negative; the score check is only a guard against TTS surprises
+    return len(_letters(heard)) >= 2 and wake_word_score(heard) < 0.95
 
 
 _ASR = None
@@ -173,39 +152,27 @@ def _asr():
     return _ASR
 
 
-def matches(heard: str, phrase: str, min_ratio: float = 0.75) -> bool:
-    import difflib
-    h, p = _letters(heard), _letters(phrase)
-    if len(h) > 1.2 * len(p) + 1:                       # a neighbour's word leaked in ("... акылай акылай")
-        return False
-    return difflib.SequenceMatcher(None, h, p).ratio() >= min_ratio
-
-
 def write_batch(name: str, kind: str, x: np.ndarray, phrases: list[str], verify: bool = True) -> tuple[int, int]:
-    """Keep the raw batch (paid for; re-cut later with `recut`), save one wav per phrase.
-
-    With verify, every piece is transcribed and kept only if the text matches its phrase.
-    Returns (kept, rejected)."""
+    """Keep the raw batch (paid for; `recut` can redo this later), then save every piece that GigaAM
+    confirms (positive: ends in «Акылай»; others: speech without it). Returns (kept, rejected)."""
     raw = OUT / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     A.save(raw / f"{name}__{kind}.wav", x)
     (raw / f"{name}__{kind}.txt").write_text("\n".join(phrases), encoding="utf-8")
+    (OUT / kind).mkdir(exist_ok=True)
     for old in (OUT / kind).glob(f"{name}_[0-9][0-9][0-9].wav"):
         old.unlink()                                    # recut must not leave stale pieces behind
-    segs = cut(x, phrases)
-    if segs is None:
-        return 0, len(phrases)
-    (OUT / kind).mkdir(exist_ok=True)
     kept, log = 0, []
-    for i, (seg, phrase) in enumerate(zip(segs, phrases)):
+    segs = pieces(x)
+    for i, seg in enumerate(segs):
         heard = _asr().transcribe(seg) if verify else ""
-        ok = not verify or matches(heard, phrase)
-        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {phrase} | {heard}")
+        ok = not verify or keep(kind, heard)
+        log.append(f"{'OK ' if ok else 'BAD'} {i:03d} {len(seg) / SR:4.2f}s | {heard}")
         if ok:
             A.save(OUT / kind / f"{name}_{i:03d}.wav", seg)
             kept += 1
     (OUT / kind / f"{name}.txt").write_text("\n".join(log), encoding="utf-8")
-    return kept, len(phrases) - kept
+    return kept, len(segs) - kept
 
 
 def recut(args):
@@ -266,7 +233,15 @@ def gen(args):
 
     if args.system:
         vs = api.call("GET", "/voices", params={"language": "ky"}).json()["voices"]
-        voices = [(f"sys_{v['name']}", v["id"], None) for v in vs if v["type"] == "system" and v["available"]]
+        voices, seen = [], set()
+        for v in vs:
+            if v["type"] != "system" or not v["available"]:
+                continue
+            name = f"sys_{v['name']}"
+            if name in seen:                            # several system voices share a name (Asel, Azamat ...)
+                name += "_" + v["id"][-6:]
+            seen.add(name)
+            voices.append((name, v["id"], None))
     else:
         if not args.consent:
             raise SystemExit("cloning needs --consent: AkylAI asks you to confirm you have the right to clone "
