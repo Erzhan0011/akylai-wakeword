@@ -24,6 +24,9 @@ Everyone uses the **same team AkylAI account** (one monthly budget), so split th
 | 3 | 2 | cloned voices |
 
 `--part` makes each person read different Emolia shards, so nobody picks the same speakers.
+
+**Only teammate 1 runs `gen --system`.** The system voices are the same 66 voices for everyone, so a
+second run would only duplicate them and burn quota. Everyone else uses only cloned voices.
 Agree on how many voices each person makes, so the team stays within the quota (see the Quota section).
 
 ## 1. One-time setup (Windows, PowerShell)
