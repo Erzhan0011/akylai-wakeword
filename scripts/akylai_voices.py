@@ -37,6 +37,8 @@ REPO = Path(__file__).resolve().parent.parent
 OUT = ROOT / "akylai_tts"
 REFS = ROOT / "emolia_refs"
 BASE = os.environ.get("AKYLAI_BASE", "https://akylai.com/api/v1")
+# How people really call a speaker. In every positive batch, so long phrases never crowd them out.
+CORE_POSITIVE = ["Акылай", "Акылай!", "Акылай?", "Акылай, Акылай", "Эй, Акылай", "Салам, Акылай"]
 SHARDS = ["EN-B{:06d}_yodas", "DE-B{:06d}_yodas", "FR-B{:06d}_yodas", "KO-B{:06d}_yodas",
           "JA-B{:06d}_yodas", "ZH-B{:06d}_standard"]
 
@@ -263,7 +265,10 @@ def gen(args):
             for kind, pool, n in batches:
                 if n <= 0:
                     continue
-                phrases = rng.sample(pool, min(n, len(pool)))
+                core = [p for p in CORE_POSITIVE if p in pool] if kind == "positive" else []
+                rest = [p for p in pool if p not in core]
+                phrases = core[:n] + rng.sample(rest, min(n - len(core[:n]), len(rest)))
+                rng.shuffle(phrases)
                 text = "\n\n".join(p if p[-1] in ".!?…" else p + "." for p in phrases)
                 kept, bad = write_batch(name, kind, api.tts(text, voice_id), phrases, verify=not args.no_verify)
                 print(f"  {name} {kind}: {kept} clips kept, {bad} rejected")
