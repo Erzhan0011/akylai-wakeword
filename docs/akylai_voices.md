@@ -112,15 +112,18 @@ Then retrain: `04_extract_features.py` → `05_train.py --steps 6000` → `06_ev
 - **System voices** cost audio minutes but no clones.
 - **Why phrases are batched:** one long job is spoken and then cut into phrases, which saves minutes.
   Each piece is checked with GigaAM speech recognition (downloaded once on the first run, runs on your
-  PC, free). A piece whose text doesn't match its phrase is thrown away. Expect about 18 of 20 kept.
+  PC, free): a wake-word piece must end in «Акылай», the others must not contain it. The batch is cut by
+  the word times GigaAM reports, or at the pauses if that keeps more clips. This takes a minute or two per
+  voice without a GPU.
 - **Nothing paid for is lost:** the uncut audio stays in `work/akylai_tts/raw/`.
-  `python scripts/akylai_voices.py recut` redoes the cutting without calling the API.
+  `python scripts/akylai_voices.py recut` redoes the cutting without calling the API. Run it once after
+  updating the script: it replaces the clips in `positive/`, `confusable/` and `negative/`.
 
 ## Check before handing over
 
 - Listen to about 10 clips from `work/akylai_tts/positive/`. Each must be one phrase ending in «Акылай»,
   not cut off and not two phrases together.
-- `<speaker>.txt` next to the clips shows `OK` / `BAD`, the phrase, and what speech recognition heard.
+- `<speaker>.txt` next to the clips shows `OK` / `BAD`, the length, and what speech recognition heard.
 - `gen` prints `N clips kept, M rejected` per batch. Many rejected (more than about 5 of 20): stop and tell
   whoever maintains the script.
 
