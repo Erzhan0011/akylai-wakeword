@@ -155,6 +155,8 @@ def main():
 
     new = pd.DataFrame(rows)
     old = load_meta() if META.exists() else pd.DataFrame()
+    if len(old) and len(new):
+        old = old[~old.path.isin(new.path)]          # a rerun rewrites 0000000.wav ... -> replace, don't duplicate rows
     df = pd.concat([old, new], ignore_index=True)
     # TTS clips go to train only: the test set must stay made of real/held-out voices.
     if args.split == "train":
