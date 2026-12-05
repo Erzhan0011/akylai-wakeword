@@ -81,6 +81,12 @@ python scripts/06_evaluate.py --models "work/runs/*/akylai.onnx"
 | `06_evaluate.py` | наши модели против старых: чистый звук и 10 «злых» условий, ложные срабатывания в час, `--verifier` для GigaAM |
 | `07_mine_false_positives.py` | гоняет модель по длинным записям, собирает ложные срабатывания как новые негативы (`--gigaam` проверяет каждое) |
 | `08_calibrate_verifier.py` | проверяет, как GigaAM отличает «акылай» от похожих слов, помогает выбрать порог |
+| `09_split_words.py` | видео с YouTube (yt-dlp) или свой файл → распознавание (mms-1b-all) → отдельные слова: похожие имена → `confusable`, остальные → `negative` |
+| `akylai_voices.py` | много голосов: опорные клипы Emolia → клон голоса AkylAI → синтез фраз (нужен `AKYLAI_API_KEY`), нарезка по словам GigaAM; см. `docs/akylai_voices.md` |
+| `fetch_fleurs.py` | живая кыргызская речь google/fleurs (`ky_kg`) как негативы, фразы с «акылай» пропускаются |
+| `make_noise.py` | синтетический фон (белый/розовый/коричневый шум, гул сети, «музыка»), фиксированный seed |
+| `prep_real_noise.py` | свои записи шума (любое аудио/видео из `work/real_noise/`) → клипы по 15 с для фона |
+| `use_shared_split.py` | подкладывает общее разбиение `splits/metadata.csv` вместо шага `02` |
 | `demo_mic.py` | живая проверка с микрофона |
 
 Все настройки — в `configs/default.yaml`. Свой конфиг: `--config my.yaml` (перекрывает только указанные поля).
