@@ -9,6 +9,9 @@ features:
     positive_tts: 2
     confusable: 4               # hard negatives: кулай, алтынай, лайк ...
     negative: 1
+  confusable_real_rounds: 10    # real people's look-alikes (Абылай, Агылай...) get as many copies as real «Акылай»
+  confusable_fast: {p: 0.5, range: [1.15, 1.4]}   # half of the confusable copies sped up (fast «Абылай» fired v4)
+  positive_fast: {p: 0.5, range: [1.15, 1.4]}     # same for «Акылай»: fast real «Акылай» was missed (7/19)
   background_windows: 40000     # pure noise / music / speech-without-wake-word windows
   extra_background_dirs: []     # folders with your own noise/music/podcasts (any length)
   rir_dirs: []                  # optional real room/speaker impulse responses (e.g. rir_device.wav)

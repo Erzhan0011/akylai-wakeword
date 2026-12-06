@@ -67,6 +67,8 @@ def main():
     ap.add_argument("--head", help="override train.head")
     ap.add_argument("--steps", type=int)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init", help="fine-tune: start from this head.pt instead of random weights")
+    ap.add_argument("--lr", type=float, help="override train.lr (use ~5x lower for fine-tuning)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     tc = cfg["train"]
@@ -74,6 +76,8 @@ def main():
         tc["head"] = args.head
     if args.steps:
         tc["steps"] = args.steps
+    if args.lr:
+        tc["lr"] = args.lr
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -86,6 +90,9 @@ def main():
     counts = {g: max(1, int(round(tc["batch_size"] * w / tot))) for g, w in mix.items()}
 
     model = M.build(tc["head"], layer_size=tc["layer_size"], n_blocks=tc["n_blocks"], dropout=tc["dropout"]).to(device)
+    if args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device))
+        print(f"fine-tuning from {args.init}")
     print(f"head={tc['head']} params={sum(p.numel() for p in model.parameters()):,} device={device}")
     opt = torch.optim.AdamW(model.parameters(), lr=tc["lr"], weight_decay=tc["weight_decay"])
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=tc["lr"], total_steps=tc["steps"], pct_start=0.1)
