@@ -84,6 +84,8 @@ def group_of(row) -> str:
 
 def cached(name: str, jobs: list, key: str, fe: FeatureExtractor, pool) -> np.ndarray:
     """Features of one source folder. Recomputed only when its clip list or the settings change."""
+    # ponytail: keyed on paths, not audio content - if clips are rewritten under the same names (e.g. a recut),
+    # delete work/features/cache/<split>__<group>__<folder>.* by hand; add file sizes to the key if that becomes common
     f, kf = CACHE / f"{name}.npy", CACHE / f"{name}.key"
     if f.exists() and kf.exists() and kf.read_text() == key:
         x = np.load(f)
