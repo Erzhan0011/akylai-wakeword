@@ -133,7 +133,8 @@ def keep(kind: str, heard: str) -> bool:
     from akylai.verifier import wake_word_score
     # confusable / general batches never contain «Акылай» in the text (03 checks false.json),
     # so any real speech is a valid negative; the score check is only a guard against TTS surprises
-    return len(_letters(heard)) >= 2 and wake_word_score(heard) < 0.95
+    # also reject «акылай» hidden across a word break ("салама кылай" = «Салам, Акылай»)
+    return len(_letters(heard)) >= 2 and wake_word_score(heard) < 0.95 and "акылай" not in _letters(heard)
 
 
 _ASR = None
@@ -306,6 +307,10 @@ def gen(args):
     api = Api()
     true = json.loads((REPO / "configs" / "true.json").read_text(encoding="utf-8"))["positive"]
     false = json.loads((REPO / "configs" / "false.json").read_text(encoding="utf-8"))
+    if args.conf_phrases:                               # targeted near-misses instead of the general list
+        false["confusables"] = json.loads(Path(args.conf_phrases).read_text(encoding="utf-8"))["confusables"]
+        if any("акылай" in p.lower() for p in false["confusables"]):
+            raise SystemExit(f"{args.conf_phrases}: a confusable contains «Акылай»")
     batches = [("positive", true, args.n_pos), ("confusable", false["confusables"], args.n_conf),
                ("negative", false["general"], args.n_neg)]
     done_file = OUT / "done.txt"
@@ -386,9 +391,14 @@ def main():
     g.add_argument("--n-neg", type=int, default=10, help="general phrases per voice (one TTS job)")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--no-verify", action="store_true", help="skip the GigaAM check of every clip")
+    g.add_argument("--conf-phrases", help="json {'confusables': [...]} to use instead of configs/false.json")
+    ap.add_argument("--out", help="output folder instead of work/akylai_tts (own done.txt, so voices can run again)")
     rc = sub.add_parser("recut", help="re-cut saved raw batches without calling the API")
     rc.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
+    if args.out:
+        global OUT
+        OUT = Path(args.out)
     {"refs": refs, "gen": gen, "recut": recut}[args.cmd](args)
 
 
