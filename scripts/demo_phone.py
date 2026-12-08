@@ -2,6 +2,7 @@
 
     python scripts/demo_phone.py --model work/runs/akylai/akylai.onnx
     -> open https://<PC IP>:8443 on the phone, accept the certificate warning, tap Start.
+    python scripts/demo_phone.py --save-as confusable   # recording mode: every utterance -> work/real_voices/phone_me/confusable/
 
 The phone streams its mic to the PC; the PC runs the same WakeWordDetector as demo_mic.py.
 HTTPS is needed because phone browsers only allow the mic on secure pages (self-signed cert in work/).
@@ -14,11 +15,13 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 
+from akylai import audio as A
 from akylai.cfg import load_config
 from akylai.config import CHUNK_SAMPLES
 from akylai.detector import WakeWordDetector
@@ -35,7 +38,7 @@ button{font-size:1.4em;padding:14px 28px;border-radius:10px}
 li{font-size:1.1em}</style></head><body>
 <h2>Акылай wake word</h2><button id="b">Start</button>
 <div id="bar"><div id="fill"></div></div><div>score <span id="s">-</span> / thr <span id="t">-</span></div>
-<div id="hit"></div><ol id="log"></ol>
+<div id="hit"></div><div id="rec" style="color:#f66"></div><ol id="log"></ol>
 <script>
 let q = Promise.resolve(), hitTimer;
 b.onclick = async () => {
@@ -54,6 +57,7 @@ b.onclick = async () => {
 function show(r) {
   fill.style.width = (r.score * 100) + "%"; s.textContent = r.score.toFixed(3); t.textContent = r.thr;
   fill.style.background = r.score >= r.thr ? "#fc4" : "#4c8";
+  if (r.saved !== undefined) rec.textContent = "● recording: " + r.saved + " clips saved";
   if (r.text !== undefined) {
     log.insertAdjacentHTML("afterbegin", "<li>" + new Date().toLocaleTimeString() + "  heard: «" + r.text + "» " + (r.fired ? "✅" : "❌ rejected") + "</li>");
   }
@@ -87,6 +91,9 @@ def main():
     ap.add_argument("--threshold", type=float)
     ap.add_argument("--verifier", action="store_true")
     ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--save-as", choices=["positive", "confusable"],
+                    help="recording mode: save every utterance as this kind (say ONLY that kind of word)")
+    ap.add_argument("--speaker", default="phone_me", help="-> work/real_voices/<speaker>/<kind>/ (never test_*)")
     args = ap.parse_args()
     settings = load_config(args.config)["detector"]
     if args.threshold is not None:
@@ -96,6 +103,32 @@ def main():
     thr = det.cfg["verifier_threshold"] if settings["verifier"] else det.cfg["threshold"]   # the gate that matters
     lock = threading.Lock()
     rest = [np.zeros(0, np.float32)]          # samples left over from the last POST (< one 80 ms step)
+    rec = None
+    if args.save_as:
+        if det.vad is None:
+            raise SystemExit("recording mode needs the VAD (detector.vad_threshold > 0)")
+        if args.speaker.startswith("test_"):
+            raise SystemExit("test_* speakers are test-only; recordings here are for training")
+        out = Path("work/real_voices") / args.speaker / args.save_as
+        out.mkdir(parents=True, exist_ok=True)
+        rec = dict(out=out, speaking=0, quiet=0, peak=0.0, n=len(list(out.glob("*.wav"))))
+
+    def record(ev, best):
+        """Save the 2 s window at the end of every utterance (word end ~0.3 s before the window end)."""
+        if ev["vad"] >= 0.5:
+            rec.update(speaking=rec["speaking"] + 1, quiet=0, peak=max(rec["peak"], ev["score"]))
+        elif rec["speaking"]:
+            rec["quiet"] += 1
+            rec["peak"] = max(rec["peak"], ev["score"])
+            if rec["quiet"] == 4 and rec["speaking"] < 4:          # < 320 ms of speech: a click or breath, skip
+                rec.update(speaking=0, quiet=0, peak=0.0)
+            elif rec["quiet"] == 4:                                # 320 ms of silence: the utterance is over
+                rec["n"] += 1
+                name = f"{time.strftime('%H%M%S')}_{rec['n']:03d}_s{int(rec['peak'] * 100):02d}.wav"
+                A.save(rec["out"] / name, det.buf.copy())
+                print(f"\n   saved {args.save_as} #{rec['n']}: {name}")
+                rec.update(speaking=0, quiet=0, peak=0.0)
+        best["saved"] = rec["n"]
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -117,6 +150,8 @@ def main():
                 for i in range(0, n, CHUNK_SAMPLES):
                     ev = det.process(x[i:i + CHUNK_SAMPLES])
                     best["score"] = max(best["score"], ev["score"])
+                    if rec is not None and ev["vad"] is not None:
+                        record(ev, best)
                     if ev["text"] is not None:                  # verifier ran (accepted or not)
                         best["text"] = ev["text"]
                         print(f"\n   GigaAM heard: {ev['text']!r} -> {'ACCEPT' if ev['fired'] else 'reject'}")
@@ -139,6 +174,8 @@ def main():
     ctx.load_cert_chain(CERT, KEY)
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     print(f"model={args.model} threshold={thr}")
+    if rec:
+        print(f"RECORDING: every utterance -> {rec['out']} as {args.save_as} ({rec['n']} already there)")
     print(f"open on the phone: https://{lan_ip()}:{args.port}  (accept the certificate warning, tap Start)")
     srv.serve_forever()
 
